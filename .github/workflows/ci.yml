@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dispatch
+          POSTGRES_PASSWORD: dispatch
+          POSTGRES_DB: dispatch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dispatch -d dispatch"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DISPATCH_TEST_POSTGRES_URL: postgresql://dispatch:dispatch@localhost:5432/dispatch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff format --check src tests
+      - run: uv run ruff check src tests
+      - run: uv run mypy
+      - run: uv run pytest -q

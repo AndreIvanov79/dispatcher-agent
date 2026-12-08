@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dispatch.config import TenantConfig
+from dispatch.ports.mail import MailMessage
+
+TESTS = Path(__file__).parent
+FIXTURES = TESTS / "fixtures"
+
+
+def fixture_text(name: str) -> str:
+    return (FIXTURES / "emails" / name).read_text(encoding="utf-8")
+
+
+def golden(name: str) -> dict[str, Any]:
+    return json.loads((TESTS / "evals" / "golden" / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def make_config(**overrides: Any) -> TenantConfig:
+    data: dict[str, Any] = {
+        "tenant_id": "test",
+        "company": {"name": "Acme Freight LLC", "contact": "(555) 010-0100"},
+        "storage": {"provider": "memory"},
+        "providers": {
+            port: [{"provider": "mock"}]
+            for port in ("mail", "loadboard", "rates", "mileage", "vetting", "messaging")
+        },
+        "policies": {
+            "default_external": "approve",
+            "actions": {
+                "post_load": {
+                    "mode": "approve",
+                    "deny_if": [{"arg": "rate", "op": "gt", "value": 10000}],
+                }
+            },
+        },
+    }
+    data.update(overrides)
+    return TenantConfig.model_validate(data)
+
+
+def make_email(body: str, message_id: str = "<tender-1@example>") -> MailMessage:
+    return MailMessage(
+        message_id=message_id,
+        sender="tenders@example-brewing.example",
+        subject="Tender - BRW1 - TAUNTON, MA",
+        body_text=body,
+        received_at=datetime(2025, 3, 27, 18, 58, tzinfo=UTC),
+    )
+
+
+@pytest.fixture
+def config() -> TenantConfig:
+    return make_config()
+
+
+@pytest.fixture
+def tender_text() -> str:
+    return fixture_text("tender_starred_anon.txt")

@@ -1,0 +1,76 @@
+"""Load board port (DAT, Truckstop, 123Loadboard, Direct Freight...)."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Protocol
+
+from pydantic import BaseModel, Field
+
+from dispatch.domain import EquipmentType, LoadPosting
+from dispatch.ports.base import Provider
+
+
+class PostingRequest(BaseModel):
+    """Minimal posting contract (mirrors the fields of a typical 'post load' form)."""
+
+    load_id: str
+    pickup_date: date
+    pickup_hours: str | None = None
+    origin: str  # "City, ST"
+    destination: str
+    drop_off_hours: str | None = None
+    full_load: bool = True
+    equipment: EquipmentType
+    length_ft: int | None = None
+    weight_lbs: int | None = None
+    rate: Decimal | None = None
+    reference_id: str | None = None
+    commodity: str | None = None
+    contact: str
+    comments: str | None = None
+
+
+class SearchCriteria(BaseModel):
+    origin_state: str
+    origin_city: str | None = None
+    destination_states: list[str] = Field(default_factory=list)
+    equipment: EquipmentType
+    pickup_date: date
+    max_deadhead_miles: int = 150
+
+
+class LoadMatch(BaseModel):
+    board: str
+    external_id: str
+    origin: str
+    destination: str
+    pickup_date: date
+    equipment: EquipmentType
+    rate: Decimal | None = None
+    miles: int | None = None
+    broker_name: str | None = None
+    broker_mc: str | None = None
+    contact: str | None = None
+
+
+class TruckMatch(BaseModel):
+    board: str
+    external_id: str
+    carrier_name: str
+    mc_number: str | None = None
+    origin: str
+    equipment: EquipmentType
+    available_date: date
+    contact: str | None = None
+
+
+class LoadBoard(Provider, Protocol):
+    async def post_load(self, request: PostingRequest) -> LoadPosting: ...
+
+    async def remove_posting(self, posting_id: str) -> None: ...
+
+    async def search_loads(self, criteria: SearchCriteria) -> list[LoadMatch]: ...
+
+    async def search_trucks(self, criteria: SearchCriteria) -> list[TruckMatch]: ...

@@ -1,0 +1,64 @@
+from __future__ import annotations
+
+from typing import Any, ClassVar
+
+from dispatch.adapters.mock._base import CallRecorder
+from dispatch.domain import Carrier, Load
+from dispatch.domain.models import utcnow
+from dispatch.ports.base import Capability, ConflictError, NotFoundError, Port
+from dispatch.ports.storage import LoadQuery
+from dispatch.registry import register
+
+
+@register(Port.STORAGE, "memory")
+class InMemoryLoadRepository(CallRecorder):
+    """Process-local storage. Implements optimistic locking like the real backends."""
+
+    provider: ClassVar[str] = "memory"
+    capabilities: ClassVar[frozenset[Capability]] = frozenset(
+        {Capability.LOADS_READ, Capability.LOADS_WRITE}
+    )
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+        self._loads: dict[str, Load] = {}
+        self._carriers: dict[str, Carrier] = {}
+
+    async def get(self, load_id: str) -> Load:
+        self._record("get", load_id=load_id)
+        try:
+            return self._loads[load_id].model_copy(deep=True)
+        except KeyError:
+            raise NotFoundError(f"load {load_id} not found") from None
+
+    async def upsert(self, load: Load, *, expected_version: int | None = None) -> Load:
+        self._record("upsert", load_id=load.id, expected_version=expected_version)
+        current = self._loads.get(load.id)
+        current_version = current.version if current else 0
+        if expected_version is not None and expected_version != current_version:
+            raise ConflictError(
+                f"load {load.id}: expected version {expected_version}, stored {current_version}"
+            )
+        stored = load.model_copy(
+            deep=True, update={"version": current_version + 1, "updated_at": utcnow()}
+        )
+        self._loads[load.id] = stored
+        return stored.model_copy(deep=True)
+
+    async def find(self, query: LoadQuery) -> list[Load]:
+        self._record("find", query=query.model_dump())
+        result = []
+        for load in self._loads.values():
+            if query.statuses and load.status not in query.statuses:
+                continue
+            if query.shipment_id and load.refs.shipment_id != query.shipment_id:
+                continue
+            if query.source_message_id and (
+                load.source is None or load.source.message_id != query.source_message_id
+            ):
+                continue
+            if query.assigned_dispatcher and load.assigned_dispatcher != query.assigned_dispatcher:
+                continue
+            result.append(load.model_copy(deep=True))
+        result.sort(key=lambda ld: ld.created_at)
+        return result[: query.limit]

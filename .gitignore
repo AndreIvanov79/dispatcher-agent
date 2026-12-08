@@ -1,0 +1,36 @@
+# Legacy prototype: contains OAuth client secrets, a service-account key and Gmail
+# refresh tokens. It is kept locally for reference only and must never be committed.
+dispatcher_project/
+
+# Secrets
+.env
+.env.*
+!.env.example
+client_secret*.json
+service-account*.json
+token.json
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Local data
+data/
+*.sqlite
+*.sqlite3
+*.db
+out/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

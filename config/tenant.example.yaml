@@ -1,0 +1,101 @@
+# Tenant configuration. Copy to config/tenant.yaml and adjust.
+# Every provider can be swapped here without touching agents or graphs.
+tenant_id: demo
+company:
+  name: Acme Freight LLC
+  contact: "(555) 010-0100 (Primary Phone)"
+  email: dispatch@acme-freight.example
+  mc_number: "000000"
+
+# Primary business database: memory | sqlite | (phase 1+) postgres | gsheets | excel | airtable | ...
+storage:
+  provider: sqlite
+  options:
+    path: data/demo.sqlite
+
+# Integrations. A list means fan-out (e.g. post to several load boards).
+providers:
+  mail: [{provider: mock}]
+  loadboard: [{provider: mock, options: {board_name: mockboard}}]
+  rates: [{provider: mock}]
+  mileage: [{provider: mock}]
+  vetting: [{provider: mock}]
+  tracking: [{provider: mock}]
+  eld: [{provider: mock}]
+  accounting: [{provider: mock}]
+  factoring: [{provider: mock}]
+  edi: [{provider: mock}]
+  messaging: [{provider: mock}]
+  documents: [{provider: mock}]
+
+# Who may do what. Modes: auto | approve | deny.
+# Rules compare tool arguments: ops eq ne lt lte gt gte in not_in exists missing.
+policies:
+  default_external: approve   # anything that leaves the system needs a dispatcher at first
+  default_internal: auto
+  actions:
+    accept_tender: {mode: approve}
+    decline_tender: {mode: approve}
+    post_load:
+      mode: approve
+      deny_if:
+        - {arg: rate, op: gt, value: 10000}   # sanity cap against a runaway rate
+    send_message: {mode: approve}
+
+# Agent runtime. LangGraph always orchestrates the flow (state, checkpoints,
+# approval pauses); the runtime decides how each agent talks to its model.
+#   langchain — create_agent over any chat model, including local ones
+#   anthropic — Claude through the Anthropic SDK directly (no LangChain model layer)
+agent_runtime: langchain
+# Per-agent overrides, e.g. a local model reads emails, Claude makes the calls:
+# agent_runtime_overrides: {shipper_desk: anthropic, loadboard: anthropic}
+
+langchain:
+  agents:
+    # model: "provider:model". The key goes into .env, never into this file.
+    #
+    # Presets: endpoint and key variable are filled in, only the key is needed.
+    #   preset:model                        key in .env          install
+    #   alibaba:qwen-plus                   DASHSCOPE_API_KEY    uv sync --extra openai
+    #   zai:glm-5.1          (alias glm)    ZAI_API_KEY          uv sync --extra openai
+    #   mimo:mimo-v2.5-pro   (alias xiaomi) MIMO_API_KEY         uv sync --extra openai
+    #   venice:<model>                      VENICE_API_KEY       uv sync --extra openai
+    #   deepseek:deepseek-chat              DEEPSEEK_API_KEY     uv sync --extra deepseek
+    #   mistralai:mistral-large-latest      MISTRAL_API_KEY      uv sync --extra mistral
+    #   openrouter:<vendor>/<model>         OPENROUTER_API_KEY   uv sync --extra openrouter
+    #     (also openrouter:openrouter/free — free models, slow; routed with require_parameters)
+    #   meta:<model>                        MODEL_API_KEY        uv sync --extra meta
+    # Model ids change; take them from the provider's model list.
+    #
+    # base_url overrides the preset's endpoint (another region or plan):
+    #   Alibaba Cloud: Singapore https://dashscope-intl.aliyuncs.com/compatible-mode/v1 (default),
+    #     Virginia https://dashscope-us.aliyuncs.com/compatible-mode/v1,
+    #     Beijing https://dashscope.aliyuncs.com/compatible-mode/v1 (each region has its own key)
+    #   GLM: China https://open.bigmodel.cn/api/paas/v4/, Coding Plan https://api.z.ai/api/coding/paas/v4/
+    #   MiMo Token Plan: the base URL from the Token Plan page
+    # api_key_env overrides the key variable (e.g. two accounts of one provider).
+    #
+    # Anything else goes to init_chat_model as is:
+    #   ollama:qwen3:8b + base_url http://localhost:11434     local Ollama, no key (--extra ollama)
+    #   openai:<model> + base_url + api_key_env               vLLM, LM Studio, any OpenAI-compatible
+    #   openai:gpt-5, google_genai:gemini-3-pro, groq:...      their usual *_API_KEY variables
+    default:
+      model: alibaba:qwen-plus
+      options: {temperature: 0}
+    # One agent on another provider:
+    # extraction: {model: deepseek:deepseek-chat}
+    #
+    # structured_output (extraction): provider = JSON schema, tool = a forced tool call,
+    # auto = the preset's choice (Alibaba: provider) or the integration's default.
+    # If a provider rejects the request, switch it.
+    # Provider-specific request fields go into options, e.g. Qwen thinking models:
+    # options: {extra_body: {enable_thinking: false}}
+
+anthropic:
+  thinking_prefix_mismatch: drop_block
+  agents:
+    # Claude Opus 5.5 by default; effort is always explicit; adaptive thinking.
+    default: {model: claude-opus-5-5, effort: medium, refusal_fallback: true}
+    extraction: {effort: medium}
+    shipper_desk: {effort: high}
+    loadboard: {effort: medium}

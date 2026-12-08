@@ -1,0 +1,53 @@
+{
+  "input": "fixtures/emails/broker_offer_freeform_anon.txt",
+  "expected": {
+    "document_type": "load_offer",
+    "customer_name": "Northwind Logistics",
+    "shipment_id": "NW-55821",
+    "references": [
+      {
+        "name": "po",
+        "value": "7741203"
+      }
+    ],
+    "equipment": "R",
+    "commodity": "fresh produce (grapes)",
+    "weight_lbs": 38000,
+    "linehaul_rate_usd": 1850.0,
+    "response_required_by_local": null,
+    "response_timezone": null,
+    "stops": [
+      {
+        "sequence": 1,
+        "type": "pickup",
+        "facility_account": null,
+        "facility_name": "Valley Fresh Packing",
+        "address_line": "2450 S Orchard Ave",
+        "city": "Fresno",
+        "state": "CA",
+        "postal_code": "93725",
+        "phone": null,
+        "appointment_local": "2025-12-10T08:00",
+        "timezone": "America/Los_Angeles"
+      },
+      {
+        "sequence": 2,
+        "type": "delivery",
+        "facility_account": null,
+        "facility_name": "Desert Grocers DC",
+        "address_line": "4800 W Buckeye Rd",
+        "city": "Phoenix",
+        "state": "AZ",
+        "postal_code": "85043",
+        "phone": null,
+        "appointment_local": "2025-12-11T06:00",
+        "timezone": "America/Phoenix"
+      }
+    ],
+    "special_instructions": [
+      "Keep at 34F continuous"
+    ],
+    "low_confidence_fields": []
+  },
+  "notes": "Free-form broker offer: no template parser matches, exercises the LLM path. 'All-in' rate stored as linehaul; scoring should treat special_instructions loosely."
+}

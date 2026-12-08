@@ -1,0 +1,125 @@
+"""Inbound tender flow, the parts that do not depend on the agent runtime.
+
+    email → extract → (brokered tender?) → price → shipper_desk agent
+          → (accepted?) → loadboard agent → done
+
+Deterministic steps live here. `tender_graph` wires them into one LangGraph graph;
+the agent runtimes differ only in how an agent talks to its model.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from dispatch.config import TenantConfig
+from dispatch.domain import Direction, LoadStatus, SourceRef, transition
+from dispatch.extraction import ExtractedLoad, is_complete, run_template_parsers, to_load
+from dispatch.ports.base import Capability, Port
+from dispatch.ports.mail import MailMessage
+from dispatch.ports.rates import lane_for_load
+from dispatch.ports.storage import LoadQuery
+from dispatch.registry import Providers
+
+TenderDecision = Literal["accepted", "declined", "undecided"]
+LlmExtractor = Callable[[str], Awaitable[ExtractedLoad]]
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    name: str
+    prompt: str
+    tools: tuple[str, ...]
+    max_model_calls: int = 12
+    max_tool_calls: int = 20
+
+
+SHIPPER_DESK = AgentSpec(
+    "shipper_desk",
+    "shipper_desk",
+    ("get_load", "get_market_rate", "accept_tender", "decline_tender"),
+)
+LOADBOARD = AgentSpec("loadboard", "loadboard", ("get_load", "get_market_rate", "post_load"))
+EXTRACTION_MAX_MODEL_CALLS = 3
+
+
+@dataclass
+class TenderContext:
+    config: TenantConfig
+    providers: Providers
+    prefer_llm: bool = False  # skip template parsers (exercises LLM extraction)
+
+
+def render_email(msg: MailMessage) -> str:
+    header = f"From: {msg.sender}\nSubject: {msg.subject}\nDate: {msg.received_at.isoformat()}"
+    return f"{header}\n\n{msg.body_text}"
+
+
+async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> dict[str, str]:
+    """Email → stored load in status PARSED. Template parsers first, the LLM otherwise."""
+    repo = ctx.providers.storage
+    existing = await repo.find(LoadQuery(source_message_id=msg.message_id, limit=1))
+    if existing:  # the same email delivered twice must not create a second load
+        return {"load_id": existing[0].id, "extraction_source": "existing"}
+
+    parsed = None if ctx.prefer_llm else run_template_parsers(msg.body_text)
+    if parsed and is_complete(parsed[1]):
+        source, extracted = f"template:{parsed[0]}", parsed[1]
+    else:
+        source, extracted = "llm", await llm(render_email(msg))
+
+    load = to_load(
+        extracted,
+        tenant_id=ctx.config.tenant_id,
+        source=SourceRef(
+            channel="email",
+            message_id=msg.message_id,
+            thread_id=msg.thread_id,
+            sender=msg.sender,
+            subject=msg.subject,
+            received_at=msg.received_at,
+        ),
+    )
+    stored = await repo.upsert(transition(load, LoadStatus.PARSED))
+    return {
+        "load_id": stored.id,
+        "document_type": extracted.document_type,
+        "extraction_source": source,
+    }
+
+
+async def is_open_tender(ctx: TenderContext, load_id: str) -> bool:
+    load = await ctx.providers.storage.get(load_id)
+    return load.direction is Direction.BROKERED and load.status is LoadStatus.PARSED
+
+
+async def price(ctx: TenderContext, load_id: str) -> None:
+    """Target buy rate = market average for the lane."""
+    repo = ctx.providers.storage
+    load = await repo.get(load_id)
+    if load.status is not LoadStatus.PARSED:
+        return
+    rates = ctx.providers.first(Port.RATES, Capability.MARKET_RATE)
+    market = await rates.get_market_rate(lane_for_load(load))
+    priced = load.model_copy(
+        update={"rates": load.rates.model_copy(update={"buy_rate": market.total_avg})}
+    )
+    await repo.upsert(transition(priced, LoadStatus.PRICED), expected_version=load.version)
+
+
+async def tender_decision(ctx: TenderContext, load_id: str) -> TenderDecision:
+    status = (await ctx.providers.storage.get(load_id)).status
+    if status is LoadStatus.TENDER_ACCEPTED:
+        return "accepted"
+    if status is LoadStatus.TENDER_DECLINED:
+        return "declined"
+    return "undecided"
+
+
+def desk_task(load_id: str) -> str:
+    return f"Review the tender for load {load_id} and accept or decline it."
+
+
+def post_task(load_id: str) -> str:
+    return f"Post load {load_id} to the load boards."

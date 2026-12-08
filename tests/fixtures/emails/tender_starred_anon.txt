@@ -1,0 +1,76 @@
+---------- Forwarded message ---------
+From: Acme Freight <ops@acme-freight.example>
+Date: Tue, Apr 15, 2025 at 6:48 PM
+Subject: Fwd: Tender - BRW1 - TAUNTON, MA - 03/31 07:00
+To: dispatch@acme-freight.example <dispatch@acme-freight.example>
+
+
+
+
+---------- Forwarded message ---------
+From: Example Brewing, Inc. <tenders@example-brewing.example>
+Date: Thu, Mar 27, 2025 at 1:58 PM
+Subject: Tender - BRW1 - TAUNTON, MA - 03/31 07:00
+To: <ops@acme-freight.example>
+
+
+*ORIGINAL LOAD TENDER*
+*Carrier:**Acme Freight Llc*
+*Response Time Required By:**03/27/2025 16:54:00*   CENTRAL TIME
+*Tender Instructions:*
+
+   - Respond to this Load Tender by Date and Time specified above or Tender
+   will be considered declined .
+   - Non-refrigerated draught loads must be delivered within 14 hours of
+   load time .
+   - Refrigerated draught loads should be maintained at 38 degrees
+   Fahrenheit until delivery .
+   - Maintain drop trailer pools, please no bob tailing into the brewery .
+   - All dropped trailers must have tandems slid to the rearmost position
+   and locked .
+   - Call your Example Brewing Transportation Coordinator for any questions
+   you have about this tender .
+   - This is a Smart Rate load .
+   - Linehaul Rate is $1000 .
+   - Standard fuel surcharge and stop-off charges apply and are not
+   reflected in the above linehaul rate .
+   - By accepting this load tender you agree to the rate listed above .
+
+*Stop Number* *Stop Type* *Commodity* *Gate Check-In #*
+*1* *PICKUP* *DRY* *30100001*
+*Account #:* BRW1
+*Location Name:* BRWY-- Riverside Brewery
+*Address:* 100 BREWERY RD
+*BALDWINSVILLE , NY*   13027
+*Phone:* 3155550100
+*Fax:* 3155550199
+*PULL DATE/TIME*
+*03/31/2025 07:00:00 EASTERN TIME*
+*Trip Number* *Number of Stops* *Shipment ID* *Pymt Ref. #* *Equipment* *Same
+Day Beer* *Draught* *Non-Alcohol*
+*0* *2* *30100001* *030100001* *DRY* *N* *N* *N*
+*Stop Number* *Stop Type* *Commodity* *Gate Check-In #*
+*2* *DELIVERY* *DRY* *30100001*
+*Account #:* 40001
+*Location Name:* WSLR-- Example Distributor Taunton
+*Address:* 200 DISTRIBUTION WAY
+*TAUNTON , MA*   02780
+*Phone:* 5085550100
+*Fax:* 5085550199
+*DELIVERY DATE*
+*03/31/2025 13:00:00 EASTERN TIME*
+*Memo:*
+Stop 2 Memo: Managed delivery appointments
+Please submit pull and delivery time changes through the time change bot
+
+Example Brewing Email Disclaimer: https://example-brewing.example/email-disclaimer
+
+
+
+--
+
+
+
+
+*MC - 000000*
+*1 EXAMPLE ST, SPRINGFIELD, IL 62701*

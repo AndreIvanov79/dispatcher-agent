@@ -1,0 +1,84 @@
+"""Framework-neutral tools.
+
+A tool is a typed async function over ports plus metadata. Both agent runtimes
+use the same tools: the langchain runtime wraps them as LangChain tools, the
+anthropic runtime sends their JSON schema to the Messages API and runs them itself.
+
+Argument descriptions live in the signature (`Annotated[str, Field(description=...)]`),
+the tool description in the docstring.
+"""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, get_type_hints
+
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model
+
+from dispatch.domain import InvalidTransitionError
+from dispatch.ports.base import Capability, PortError
+
+ToolFn = Callable[..., Awaitable[str]]
+
+
+class ToolError(Exception):
+    """An expected failure the model should see and react to (bad input, wrong state)."""
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    args_model: type[BaseModel]
+    fn: ToolFn
+    capability: Capability
+    external: bool  # side effects outside our system → governed by approval policies
+
+    def input_schema(self) -> dict[str, Any]:
+        return self.args_model.model_json_schema()
+
+    def validate(self, args: Mapping[str, Any]) -> BaseModel:
+        try:
+            return self.args_model.model_validate(dict(args))
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"{'.'.join(str(p) for p in e['loc']) or 'arguments'}: {e['msg']}"
+                for e in exc.errors()
+            )
+            raise ToolError(f"invalid arguments for {self.name}: {problems}") from exc
+
+    async def run(self, args: Mapping[str, Any]) -> str:
+        parsed = self.validate(args)
+        kwargs = {name: getattr(parsed, name) for name in type(parsed).model_fields}
+        try:
+            return await self.fn(**kwargs)
+        except (PortError, InvalidTransitionError, ValueError) as exc:
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def args_model_for(fn: ToolFn, name: str) -> type[BaseModel]:
+    """Pydantic model of a function's parameters (extra arguments are rejected)."""
+    hints = get_type_hints(fn, include_extras=True)
+    fields: dict[str, Any] = {}
+    for param in inspect.signature(fn).parameters.values():
+        default = ... if param.default is inspect.Parameter.empty else param.default
+        fields[param.name] = (hints[param.name], default)
+    model_name = "".join(part.title() for part in name.split("_")) + "Args"
+    model: type[BaseModel] = create_model(
+        model_name, __config__=ConfigDict(extra="forbid"), **fields
+    )
+    return model
+
+
+def make_tool(fn: ToolFn, *, capability: Capability, external: bool) -> Tool:
+    name = fn.__name__
+    return Tool(
+        name=name,
+        description=inspect.cleandoc(fn.__doc__ or ""),
+        args_model=args_model_for(fn, name),
+        fn=fn,
+        capability=capability,
+        external=external,
+    )

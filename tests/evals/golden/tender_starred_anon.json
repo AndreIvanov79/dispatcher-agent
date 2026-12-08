@@ -1,0 +1,70 @@
+{
+  "input": "fixtures/emails/tender_starred_anon.txt",
+  "expected": {
+    "document_type": "load_tender",
+    "customer_name": "Example Brewing, Inc.",
+    "shipment_id": "30100001",
+    "references": [
+      {
+        "name": "trip_number",
+        "value": "0"
+      },
+      {
+        "name": "pymt_ref",
+        "value": "030100001"
+      },
+      {
+        "name": "gate_check_in",
+        "value": "30100001"
+      }
+    ],
+    "equipment": "V",
+    "commodity": "DRY",
+    "weight_lbs": null,
+    "linehaul_rate_usd": 1000.0,
+    "response_required_by_local": "2025-03-27T16:54",
+    "response_timezone": "America/Chicago",
+    "stops": [
+      {
+        "sequence": 1,
+        "type": "pickup",
+        "facility_account": "BRW1",
+        "facility_name": "BRWY-- Riverside Brewery",
+        "address_line": "100 BREWERY RD",
+        "city": "BALDWINSVILLE",
+        "state": "NY",
+        "postal_code": "13027",
+        "phone": "3155550100",
+        "appointment_local": "2025-03-31T07:00",
+        "timezone": "America/New_York"
+      },
+      {
+        "sequence": 2,
+        "type": "delivery",
+        "facility_account": "40001",
+        "facility_name": "WSLR-- Example Distributor Taunton",
+        "address_line": "200 DISTRIBUTION WAY",
+        "city": "TAUNTON",
+        "state": "MA",
+        "postal_code": "02780",
+        "phone": "5085550100",
+        "appointment_local": "2025-03-31T13:00",
+        "timezone": "America/New_York"
+      }
+    ],
+    "special_instructions": [
+      "Respond to this Load Tender by Date and Time specified above or Tender will be considered declined.",
+      "Non-refrigerated draught loads must be delivered within 14 hours of load time.",
+      "Refrigerated draught loads should be maintained at 38 degrees Fahrenheit until delivery.",
+      "Maintain drop trailer pools, please no bob tailing into the brewery.",
+      "All dropped trailers must have tandems slid to the rearmost position and locked.",
+      "Call your Example Brewing Transportation Coordinator for any questions you have about this tender.",
+      "This is a Smart Rate load.",
+      "Linehaul Rate is $1000.",
+      "Standard fuel surcharge and stop-off charges apply and are not reflected in the above linehaul rate.",
+      "By accepting this load tender you agree to the rate listed above."
+    ],
+    "low_confidence_fields": []
+  },
+  "notes": "Anonymized copy of the legacy sample tender; expected output reviewed by hand."
+}

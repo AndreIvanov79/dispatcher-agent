@@ -1,0 +1,18 @@
+From: Dana at Northwind Logistics <dana@northwind-logistics.example>
+To: dispatch@acme-freight.example
+Subject: Reefer Fresno CA -> Phoenix AZ, pickup Wed 12/10
+
+Hi team,
+
+Got a reefer load if you have a truck nearby:
+
+Pickup: Valley Fresh Packing, 2450 S Orchard Ave, Fresno, CA 93725 — Wed 12/10/2025, appt 08:00 PT
+Deliver: Desert Grocers DC, 4800 W Buckeye Rd, Phoenix, AZ 85043 — Thu 12/11/2025, appt 06:00 local
+Commodity: fresh produce (grapes), keep at 34F continuous
+Weight: 38,000 lbs, 53' reefer
+Rate: $1,850 all-in
+Load #: NW-55821, PO 7741203
+
+Let me know ASAP, thanks!
+Dana
+Northwind Logistics, MC 000001

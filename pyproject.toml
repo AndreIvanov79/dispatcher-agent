@@ -1,0 +1,102 @@
+[project]
+name = "dispatch-agent"
+version = "0.1.0"
+description = "Agentic freight dispatch automation on LangGraph; agents run on any model (LangChain) or on Claude (Anthropic SDK)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "langchain>=1.5,<2",
+    "langgraph>=1.2,<2",
+    "langgraph-checkpoint-postgres>=3.2,<4",
+    "langgraph-checkpoint-sqlite>=3.1,<4",
+    "psycopg[binary,pool]>=3.2,<4",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "pyyaml>=6,<7",
+    "httpx>=0.27,<1",
+    "python-dotenv>=1.0",
+    "anthropic>=2.18,<3",
+]
+
+[project.scripts]
+dispatch-spike = "dispatch.cli:main"
+
+[project.optional-dependencies]
+ollama = [
+    "langchain-ollama>=1.2.0",
+]
+openai = [
+    "langchain-openai>=1.8.8",
+]
+anthropic = [
+    "langchain-anthropic>=1.9.0",
+]
+google = [
+    "langchain-google-genai>=4.5.4",
+]
+mistral = [
+    "langchain-mistralai>=1.2.0",
+]
+groq = [
+    "langchain-groq>=1.2.1",
+]
+deepseek = [
+    "langchain-deepseek>=1.2.1",
+]
+openrouter = [
+    "langchain-openrouter>=0.3.0",
+]
+meta = [
+    "langchain-meta>=0.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=1.0,<2",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-pyyaml",
+    "langchain-ollama>=1.2.0",
+    "langchain-openai>=1.8.8",
+    "langchain-deepseek>=1.2.1",
+    "langchain-openrouter>=0.3.0",
+    "langchain-meta>=0.5.0",
+    "langchain-mistralai>=1.2.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dispatch"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "postgres: needs a Postgres URL in DISPATCH_TEST_POSTGRES_URL",
+    "live: real model calls, may cost money (Claude: ANTHROPIC_API_KEY; others: DISPATCH_TEST_MODEL + its key)",
+]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ASYNC"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # Cyrillic text in prompts/docs is intentional
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["dispatch"]
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+ignore_missing_imports = true
