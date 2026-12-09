@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -23,6 +24,28 @@ from dispatch.domain.timezones import localize, tz_for_state, tz_from_name
 from dispatch.extraction.schema import ExtractedLoad, ExtractedStop
 
 _KNOWN_REFS = {"pymt_ref", "trip_number", "gate_check_in"}
+
+# "Call your Example Brewing Transportation Coordinator": models copy the role along
+# with the company. The customer is the company, so a trailing role is dropped: a
+# person's role with its qualifiers ("Transportation Coordinator"), or a group word
+# alone ("Logistics Team" keeps "Logistics", often part of the company's name).
+_PERSON_ROLE = re.compile(
+    r"(?:\s+(?:transportation|transport|shipping|traffic|customer|account|load|tender|"
+    r"planning|service))*"
+    r"\s+(?:coordinators?|managers?|planners?|dispatchers?|representatives?|reps?|"
+    r"analysts?|specialists?)\s*$",
+    re.IGNORECASE,
+)
+_GROUP = re.compile(r"\s+(?:team|department|dept\.?|desk|office)\s*$", re.IGNORECASE)
+
+
+def company_name(name: str | None) -> str | None:
+    """The company in a customer name, without a trailing role: 'Example Brewing
+    Transportation Coordinator' → 'Example Brewing'."""
+    if not name:
+        return name
+    cleaned = _GROUP.sub("", _PERSON_ROLE.sub("", name.strip())).strip(" ,-–—")
+    return cleaned or name.strip()
 
 
 def _parse_local(value: str) -> datetime:
@@ -98,7 +121,7 @@ def to_load(
     return Load(
         tenant_id=tenant_id,
         direction=direction,
-        customer_name=extracted.customer_name,
+        customer_name=company_name(extracted.customer_name),
         refs=refs,
         equipment=EquipmentType(extracted.equipment) if extracted.equipment else None,
         commodity=extracted.commodity,

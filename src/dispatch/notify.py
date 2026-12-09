@@ -8,19 +8,22 @@ chat when the dispatcher has no Telegram id. New-load cards also go to the group
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Protocol
 
 from dispatch.adapters.messaging.telegram import Button, TelegramBot, escape
 from dispatch.adapters.storage.sheets_layout import EQUIPMENT_NAMES
 from dispatch.config import TenantConfig
-from dispatch.domain import Load
+from dispatch.domain import EquipmentType, Load
 from dispatch.flows.base import ApprovalRequest
 from dispatch.infra.system_db import SystemDB
+from dispatch.ports.base import Port
 from dispatch.ports.documents import RenderedDocument
+from dispatch.tools.replies import accept_text, decline_text
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,14 @@ CATEGORY_TITLES = {
 }
 DECISION_LABELS = {"approve": "✅ Approve", "reject": "❌ Reject"}
 DECIDED = {"approve": "✅ Approved", "reject": "❌ Rejected", "edit": "✏️ Edited"}
+EQUIPMENT_LABELS = {
+    EquipmentType.VAN: "Dry van",
+    EquipmentType.REEFER: "Reefer",
+    EquipmentType.FLATBED: "Flatbed",
+    EquipmentType.STEP_DECK: "Step deck",
+    EquipmentType.POWER_ONLY: "Power only",
+    EquipmentType.OTHER: "Other equipment",
+}
 
 
 class Notifier(Protocol):
@@ -71,6 +82,24 @@ def _when(dt: datetime | None) -> str:
     return f"{dt:%a %m/%d %H:%M}" if dt else "?"
 
 
+def _money(value: Decimal | float) -> str:
+    return f"${value:,.2f}"
+
+
+def _goods(load: Load) -> list[str]:
+    """Equipment and commodity, without saying the same thing twice ('DRY' on a dry van)."""
+    equipment = load.equipment
+    facts = [EQUIPMENT_LABELS[equipment] if equipment else None]
+    same = (
+        {EQUIPMENT_NAMES[equipment].lower(), EQUIPMENT_LABELS[equipment].lower()}
+        if equipment
+        else set()
+    )
+    if load.commodity and load.commodity.strip().lower() not in same:
+        facts.append(load.commodity)
+    return [f for f in facts if f]
+
+
 def load_card(load: Load, category: str) -> str:
     title = CATEGORY_TITLES.get(category, "New load")
     lines = [f"🚚 <b>{escape(title)}</b> · {escape(load.refs.shipment_id or load.id)}"]
@@ -81,13 +110,14 @@ def load_card(load: Load, category: str) -> str:
     pickup = _when(o.appointment.start if o and o.appointment else None)
     delivery = _when(d.appointment.start if d and d.appointment else None)
     lines.append(f"Pickup {pickup} · Delivery {delivery}")
-    facts = [EQUIPMENT_NAMES[load.equipment] if load.equipment else None,
-             f"{load.weight_lbs:,} lbs" if load.weight_lbs is not None else None,
-             commodity if (commodity := load.commodity) else None]  # fmt: skip
+    facts = _goods(load)
+    if load.weight_lbs is not None:
+        facts.insert(1, f"{load.weight_lbs:,} lbs")
     rate = load.rates.sell_rate or load.rates.linehaul
     if rate is not None:
-        facts.append(f"${rate:,.2f}")
-    lines.append(escape(" · ".join(f for f in facts if f)))
+        facts.append(_money(rate))
+    if facts:
+        lines.append(escape(" · ".join(facts)))
     if load.response_required_by:
         lines.append(f"⏰ Respond by {escape(_when(load.response_required_by))}")
     if load.assigned_dispatcher:
@@ -97,18 +127,111 @@ def load_card(load: Load, category: str) -> str:
     return "\n".join(lines)
 
 
-def approval_card(approval: ApprovalRequest, load: Load | None) -> str:
-    subject = f" · {escape(load.refs.shipment_id or load.id)}" if load else ""
-    lines = [f"🔔 <b>Approval needed</b>{subject}"]
-    if load:
-        lines.append(escape(load.lane()))
-    lines.append(f"<b>{escape(approval.action)}</b>")
-    args = json.dumps(approval.args, ensure_ascii=False, default=str)
-    lines.append(f"<code>{escape(args[:600])}</code>")
-    reason = approval.description.rpartition("Policy: ")[2].rstrip(".")
-    if reason and reason != approval.description:
-        lines.append(f"Policy: {escape(reason)}")
-    return "\n".join(lines)
+# Approval cards ask one plain question: what happens when the person presses Approve.
+# A builder returns (title, HTML lines), or None when it lacks what it needs (no load):
+# then the generic card lists the arguments in words.
+Card = tuple[str, list[str]]
+CardBuilder = Callable[[dict[str, Any], Load | None, Sequence[str]], Card | None]
+
+
+def _trip(load: Load) -> str:
+    origin = load.origin
+    pickup = origin.appointment.start if origin and origin.appointment else None
+    goods = " · ".join(_goods(load))
+    text = load.lane() + (f" · pickup {_when(pickup)}" if pickup else "")
+    return escape(text + (f" · {goods}" if goods else ""))
+
+
+def _tender_pays(load: Load) -> Decimal | None:
+    return load.rates.sell_rate or load.rates.linehaul
+
+
+def _shipper_gets(load: Load, text: str) -> list[str]:
+    source = load.source
+    if source and source.channel == "edi":
+        return ["📨 Approve sends an EDI 990 to the shipper."]
+    if source and source.sender:
+        return [f"✉️ Approve emails {escape(source.sender)}:", f"<i>{escape(text)}</i>"]
+    return ["No reply goes out: tell the shipper yourself."]
+
+
+def _accept_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    lines = [_trip(load)]
+    pays, carrier = _tender_pays(load), load.rates.buy_rate
+    money = [f"Tender pays {_money(pays)}"] if pays is not None else []
+    if carrier is not None:
+        money.append(f"market carrier rate {_money(carrier)}")
+        if pays is not None:
+            money.append(f"margin ≈ {_money(pays - carrier)}")
+    if money:
+        lines.append(escape(" · ".join(money)))
+    lines += _shipper_gets(load, accept_text(load, args.get("note")))
+    return f"Accept tender {load.refs.shipment_id or load.id}?", lines
+
+
+def _decline_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    lines = [_trip(load)]
+    if (pays := _tender_pays(load)) is not None:
+        lines.append(escape(f"Tender pays {_money(pays)}"))
+    lines += _shipper_gets(load, decline_text(load, str(args.get("reason") or "")))
+    return f"Decline tender {load.refs.shipment_id or load.id}?", lines
+
+
+def _post_card(args: dict[str, Any], load: Load | None, boards: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    where = f"load boards ({', '.join(boards)})" if boards else "load boards"
+    lines = [_trip(load)]
+    try:
+        offered: Decimal | None = Decimal(str(args.get("rate")))
+    except ArithmeticError:
+        offered = None
+    money = [f"Carriers are offered {_money(offered)}"] if offered is not None else []
+    if (pays := _tender_pays(load)) is not None:
+        money.append(f"tender pays {_money(pays)}")
+        if offered is not None:
+            money.append(f"margin {_money(pays - offered)}")
+    if money:
+        lines.append(escape(" · ".join(money)))
+    if comments := args.get("comments"):
+        lines.append(f"For carriers: <i>{escape(str(comments))}</i>")
+    return f"Post load {load.refs.shipment_id or load.id} to {where}?", lines
+
+
+def _message_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    channel, address = args.get("channel") or "chat", args.get("address") or "?"
+    lines = [_trip(load)] if load else []
+    lines.append(f"<i>{escape(str(args.get('text') or ''))}</i>")
+    return f"Send a {channel} message to {address}?", lines
+
+
+def _generic_card(action: str, args: dict[str, Any], load: Load | None) -> Card:
+    lines = [_trip(load)] if load else []
+    for name, value in args.items():
+        if name != "load_id" and value not in (None, ""):
+            lines.append(f"{escape(name.replace('_', ' '))}: {escape(str(value)[:300])}")
+    subject = f" for {load.refs.shipment_id or load.id}" if load else ""
+    return f"Allow {action.replace('_', ' ')}{subject}?", lines
+
+
+APPROVAL_CARDS: dict[str, CardBuilder] = {
+    "accept_tender": _accept_card,
+    "decline_tender": _decline_card,
+    "post_load": _post_card,
+    "send_message": _message_card,
+}
+
+
+def approval_card(approval: ApprovalRequest, load: Load | None, boards: Sequence[str] = ()) -> str:
+    """The question behind the Approve button, in words: what happens if pressed."""
+    build = APPROVAL_CARDS.get(approval.action)
+    card = build(approval.args, load, boards) if build else None
+    title, lines = card or _generic_card(approval.action, approval.args, load)
+    return "\n".join([f"🔔 <b>{escape(title)}</b>", *lines])
 
 
 def decided_card(text: str, decision: str, who: str) -> str:
@@ -164,8 +287,9 @@ class TelegramNotifier:
             for decision, label in DECISION_LABELS.items()
             if decision in approval.allowed_decisions
         ]
+        boards = [pc.provider for pc in self.config.providers.get(Port.LOADBOARD, [])]
         message_id = await self.bot.send_message(
-            chat, approval_card(approval, load), buttons=[buttons]
+            chat, approval_card(approval, load, boards), buttons=[buttons]
         )
         await asyncio.to_thread(self.db.set_card_message, card.token, chat, str(message_id))
 

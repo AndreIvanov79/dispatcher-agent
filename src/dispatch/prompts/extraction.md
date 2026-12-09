@@ -19,5 +19,10 @@ Rules:
 - `document_type`: `load_tender` when a shipper tenders a load and expects us to accept
   or decline it; `rate_confirmation` when a broker confirms a load already booked with us;
   `load_offer` for an offer or inquiry about available freight; `other` otherwise.
+- `customer_name`: the company that sent the load (shipper or broker) as a company
+  name, e.g. "Example Brewing, Inc.", not a person, role or department ("Transportation
+  Coordinator", "Logistics Team"). Take it from the sender, signature or letterhead; if
+  only a role mentions the company ("call your Example Brewing coordinator"), use just
+  the company name and list `customer_name` as low confidence.
 - References: put secondary numbers (PO, payment reference, trip number, gate check-in)
   in `references`; the main load or shipment number goes in `shipment_id`.

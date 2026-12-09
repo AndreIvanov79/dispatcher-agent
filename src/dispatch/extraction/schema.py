@@ -55,7 +55,9 @@ class ExtractedReference(_Strict):
 
 class ExtractedLoad(_Strict):
     document_type: Literal["load_tender", "rate_confirmation", "load_offer", "other"]
-    customer_name: str | None = Field(description="Shipper or broker who sent the load")
+    customer_name: str | None = Field(
+        description="Company (shipper or broker) that sent the load, not a person or role"
+    )
     shipment_id: str | None = Field(description="Primary shipment/load number")
     references: list[ExtractedReference]
     equipment: EquipmentCode | None = Field(

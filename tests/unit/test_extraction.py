@@ -65,3 +65,13 @@ def test_null_words_from_weaker_models_become_null() -> None:
     data = golden("tender_starred_anon")["expected"]
     for word in ("None", "null", "N/A", ""):
         assert ExtractedLoad.model_validate({**data, "weight_lbs": word}).weight_lbs is None
+
+
+def test_the_customer_is_a_company_not_a_role() -> None:
+    from dispatch.extraction.mapping import company_name
+
+    assert company_name("Example Brewing Transportation Coordinator") == "Example Brewing"
+    assert company_name("Acme Logistics Team") == "Acme Logistics"
+    assert company_name("ABC Carrier Rep") == "ABC Carrier"
+    for kept in ("Example Brewing, Inc.", "XYZ Transportation", "Desk Co", "Coordinator", None):
+        assert company_name(kept) == kept

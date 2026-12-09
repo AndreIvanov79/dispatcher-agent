@@ -107,7 +107,8 @@ async def test_buttons_drive_the_run_to_the_end(world: World) -> None:
     assert tg.sent("answerCallbackQuery")[-1]["text"] == "✅ Approved"
 
     desk_card, post_card = approval_cards(tg)  # the next approval: post to the load board
-    assert post_card["text"] != desk_card["text"] and "post_load" in str(post_card["text"])
+    assert str(desk_card["text"]).startswith("🔔 <b>Accept tender 30100001?</b>")
+    assert str(post_card["text"]).startswith("🔔 <b>Post load 30100001 to load boards")
     tg.press(ANNA, dict(tg.buttons(post_card))["✅ Approve"], post_card)
     await world.worker.poll_telegram_once()
     summary = tg.sent("sendMessage")[-1]

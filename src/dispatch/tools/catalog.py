@@ -21,6 +21,7 @@ from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
 from dispatch.registry import Providers
 from dispatch.tools.base import Tool, ToolFn, make_tool
+from dispatch.tools.replies import accept_text, decline_text
 from dispatch.tools.summaries import load_summary, to_json
 
 log = logging.getLogger(__name__)
@@ -91,9 +92,7 @@ def _make_accept_tender(providers: Providers, config: TenantConfig) -> ToolFn:
         stored = await providers.storage.upsert(
             transition(load, LoadStatus.TENDER_ACCEPTED), expected_version=load.version
         )
-        text = f"We accept load tender {load.refs.shipment_id or load.id} ({load.lane()})."
-        if note:
-            text += f" {note}"
+        text = accept_text(load, note)
         reply = await _reply_to_tender(providers, config, stored, accept=True, text=text)
         return to_json({"load_id": load_id, "status": stored.status.value, "reply": reply})
 
@@ -111,7 +110,7 @@ def _make_decline_tender(providers: Providers, config: TenantConfig) -> ToolFn:
         stored = await providers.storage.upsert(
             transition(load, LoadStatus.TENDER_DECLINED), expected_version=load.version
         )
-        text = f"We decline load tender {load.refs.shipment_id or load.id}: {reason}"
+        text = decline_text(load, reason)
         reply = await _reply_to_tender(providers, config, stored, accept=False, text=text)
         return to_json({"load_id": load_id, "status": stored.status.value, "reply": reply})
 
