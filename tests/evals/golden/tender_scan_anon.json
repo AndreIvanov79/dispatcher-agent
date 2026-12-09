@@ -1,0 +1,6 @@
+{
+  "input": "fixtures/emails/tender_starred_anon.txt",
+  "render": "scan",
+  "expected_from": "tender_starred_anon",
+  "notes": "The starred tender as a scanned PDF (no text layer): pages rendered to images, then the model or OCR."
+}

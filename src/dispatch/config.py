@@ -68,6 +68,9 @@ class LangChainModelConfig(BaseModel):
     # when the model profile supports it, otherwise a tool call. Local models differ,
     # so it can be forced either way.
     structured_output: Literal["auto", "provider", "tool"] = "auto"
+    # Whether the model takes images (screenshots, scanned pages) as input. When it does
+    # not, images are run through local OCR first (see `ocr`).
+    reads_images: bool = False
     options: dict[str, Any] = Field(
         default_factory=dict, description="Extra init_chat_model kwargs: temperature, timeout..."
     )
@@ -169,6 +172,17 @@ class DispatcherConfig(BaseModel):
     active: bool = True  # inactive dispatchers keep their history but get no new loads
 
 
+class OcrSettings(BaseModel):
+    """Local OCR for images when the agent's model reads only text."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    engine: Literal["rapidocr", "tesseract", "off"] = "rapidocr"
+    languages: list[str] = Field(
+        default_factory=lambda: ["eng"], description="Tesseract language codes"
+    )
+
+
 DISPATCHERS_ENV = "DISPATCHERS"
 
 
@@ -199,6 +213,7 @@ class TenantConfig(BaseModel):
     agent_runtime_overrides: dict[str, AgentRuntime] = Field(default_factory=dict)
     langchain: LangChainSettings = Field(default_factory=LangChainSettings)
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
+    ocr: OcrSettings = Field(default_factory=OcrSettings)
     # New loads are assigned round-robin among the active dispatchers. Who they are
     # (names and Telegram ids) is the deployment's data: it comes from .env
     # (DISPATCHERS), never from the YAML; see from_yaml.

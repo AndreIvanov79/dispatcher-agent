@@ -16,6 +16,7 @@ class Attachment(BaseModel):
     filename: str
     mime_type: str
     content: bytes
+    inline: bool = False  # shown in the body (pasted screenshot, signature logo)
 
 
 class MailMessage(BaseModel):

@@ -114,7 +114,7 @@ def scenario_script(scenario: Scenario) -> Script:
 
 def extraction_script(extractor: Extractor = template_extraction) -> Script:
     def script(messages: list[BaseMessage]) -> AIMessage:
-        text = str(next(m for m in messages if isinstance(m, HumanMessage)).content)
+        text = next(m for m in messages if isinstance(m, HumanMessage)).text
         return AIMessage(content=json.dumps(extractor(text)))
 
     return script

@@ -14,10 +14,11 @@ def test_plain_message_with_a_pdf() -> None:
     assert (msg.to, msg.cc) == (["dispatch@acme.example"], ["ops@acme.example"])
     assert msg.body_text.strip() == "Shipment S-100, Boston MA to Newark NJ"
     assert msg.received_at == datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
-    assert [(a.filename, a.mime_type) for a in msg.attachments] == [
-        ("tender.pdf", "application/pdf")  # the inline logo is not a document
+    assert [(a.filename, a.mime_type, a.inline) for a in msg.attachments] == [
+        ("logo.png", "image/png", True),  # shown in the body: images.py decides by size
+        ("tender.pdf", "application/pdf", False),
     ]
-    assert msg.attachments[0].content == b"%PDF-1.7 tender"
+    assert msg.attachments[1].content == b"%PDF-1.7 tender"
     assert msg.provider_ref == "g1"
 
 

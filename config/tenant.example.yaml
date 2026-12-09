@@ -110,15 +110,36 @@ langchain:
     default:
       model: alibaba:qwen-plus
       options: {temperature: 0}
+    # Screenshots and scans: extraction on a model that reads images (Qwen vision,
+    # $0.5/$3 per 1M tokens; checked live). A text-only model gets local OCR instead.
+    extraction:
+      model: alibaba:qwen3.6-plus
+      reads_images: true
+      structured_output: tool                         # it ignores a JSON schema
+      options: {temperature: 0, extra_body: {enable_thinking: false}}
     # One agent on another provider, e.g. a cheaper model for sorting mail:
     # intake: {model: alibaba:qwen-flash}
-    # extraction: {model: deepseek:deepseek-chat}
+    # extraction: {model: deepseek:deepseek-chat}     # text-only: images go through OCR
+    #
+    # reads_images: true when the model takes images (Qwen3.6/VL, GPT, Gemini, Claude...;
+    # the anthropic runtime always does). Then screenshots and scanned PDF pages go to
+    # the model as images; otherwise the `ocr` engine below turns them into text.
     #
     # structured_output (extraction): provider = JSON schema, tool = a forced tool call,
     # auto = the preset's choice (Alibaba: provider) or the integration's default.
     # If a provider rejects the request, switch it.
     # Provider-specific request fields go into options, e.g. Qwen thinking models:
     # options: {extra_body: {enable_thinking: false}}
+
+# Local OCR for agents whose model reads only text (reads_images: false). Runs on this
+# machine: no per-page cost, the image does not leave it for this step.
+#   rapidocr   PaddleOCR models on ONNX, no system packages     uv sync --extra ocr
+#   tesseract  the system's tesseract: apt install tesseract-ocr  uv sync --extra tesseract
+#              (languages: Tesseract codes, e.g. [eng, spa])
+#   off        images are named as unread
+ocr:
+  engine: rapidocr
+  # languages: [eng]
 
 anthropic:
   thinking_prefix_mismatch: drop_block

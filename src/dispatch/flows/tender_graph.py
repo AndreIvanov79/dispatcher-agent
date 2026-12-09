@@ -291,7 +291,7 @@ class TenderFlow:
             return MailMessage.model_validate(state["email"])
 
         async def intake(state: TenderState) -> TenderState:
-            values = await inbound.classify(email_of(state), llm_triage)
+            values = await inbound.classify(email_of(state), llm_triage, ctx.ocr_source)
             return TenderState(**values)  # type: ignore[typeddict-item]
 
         def after_intake(state: TenderState) -> str:

@@ -14,9 +14,11 @@ import hashlib
 import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from dispatch.adapters.documents.pdf import PdfDocuments
-from dispatch.extraction.attachments import render_message
+from dispatch.config import OcrSettings
+from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.flows.tender import TenderContext
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.idempotency import IdempotencyStore
@@ -25,6 +27,9 @@ from dispatch.notify import Notifier, RecordingNotifier
 from dispatch.ports.base import Capability, CapabilityNotSupportedError, Port
 from dispatch.ports.documents import DocumentRenderer, RenderedDocument
 from dispatch.ports.mail import MailMessage
+
+if TYPE_CHECKING:
+    from dispatch.extraction.ocr import OcrEngine
 
 Rotation = Callable[[str, int], int]  # (tenant, size) → index, shared across workers
 
@@ -63,8 +68,17 @@ def renderer_for(ctx: TenderContext, services: InboundServices) -> DocumentRende
     return renderer
 
 
-async def classify(msg: MailMessage, llm: LlmTriager) -> dict[str, str]:
-    result, source = await triage(render_message(msg), msg.body_text, llm)
+async def classify(
+    msg: MailMessage, llm: LlmTriager, ocr: OcrEngine | OcrSettings | None = None
+) -> dict[str, str]:
+    """Sort the email. A screenshot-only email is sorted from its image (or OCR text)."""
+
+    async def data() -> str | ModelInput:
+        return await model_input(
+            msg, reads_images=reads_images(llm), ocr=ocr, only_if_little_text=True
+        )
+
+    result, source = await triage(data, msg.body_text, llm)
     return {"category": result.category.value, "intake_source": source,
             "triage_reason": result.reason}  # fmt: skip
 

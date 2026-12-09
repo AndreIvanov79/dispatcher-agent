@@ -1,0 +1,6 @@
+{
+  "input": "fixtures/emails/tender_starred_anon.txt",
+  "render": "screenshot",
+  "expected_from": "tender_starred_anon",
+  "notes": "The starred tender as a screenshot with no email text: read by the model (reads_images) or by local OCR."
+}

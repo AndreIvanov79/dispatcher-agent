@@ -122,7 +122,7 @@ class FakeAnthropicAPI:
         n = uuid.uuid4().hex[:12]  # unique across processes, like real ids
         thinking = {"type": "thinking", "thinking": "", "signature": f"sig-{agent}-{n}"}
         if agent in ("extraction", "intake"):
-            text = to_turns(body["messages"])[0].text
+            text = "\n".join(t.text for t in to_turns(body["messages"]) if t.kind == "user")
             answer = self.extractor if agent == "extraction" else self.triager
             payload = json.dumps(answer(text))
             return {

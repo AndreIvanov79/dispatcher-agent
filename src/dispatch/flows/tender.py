@@ -11,20 +11,30 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from dispatch.config import TenantConfig
+from dispatch.config import OcrSettings, TenantConfig
 from dispatch.domain import Direction, LoadStatus, SourceRef, transition
 from dispatch.extraction import ExtractedLoad, is_complete, run_template_parsers, to_load
-from dispatch.extraction.attachments import DocumentText, documents, render_message
+from dispatch.extraction.attachments import (
+    DocumentText,
+    ModelInput,
+    documents,
+    model_input,
+    reads_images,
+    render_message,
+)
 from dispatch.ports.base import Capability, Port
 from dispatch.ports.mail import MailMessage
 from dispatch.ports.rates import lane_for_load
 from dispatch.ports.storage import LoadQuery
 from dispatch.registry import Providers
 
+if TYPE_CHECKING:
+    from dispatch.extraction.ocr import OcrEngine
+
 TenderDecision = Literal["accepted", "declined", "undecided"]
-LlmExtractor = Callable[[str], Awaitable[ExtractedLoad]]
+LlmExtractor = Callable[[str | ModelInput], Awaitable[ExtractedLoad]]
 
 
 @dataclass(frozen=True)
@@ -50,6 +60,11 @@ class TenderContext:
     config: TenantConfig
     providers: Providers
     prefer_llm: bool = False  # skip template parsers (exercises LLM extraction)
+    ocr: OcrEngine | None = None  # default: the engine in config.ocr, loaded on first use
+
+    @property
+    def ocr_source(self) -> OcrEngine | OcrSettings:
+        return self.ocr or self.config.ocr
 
 
 def render_email(msg: MailMessage) -> str:
@@ -68,7 +83,8 @@ async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> di
     if parsed and is_complete(parsed[1]):
         source, extracted = f"template:{parsed[0]}", parsed[1]
     else:
-        source, extracted = "llm", await llm(render_message(msg, docs))
+        data = await model_input(msg, reads_images=reads_images(llm), ocr=ctx.ocr_source)
+        source, extracted = "llm", await llm(data)
 
     load = to_load(
         extracted,

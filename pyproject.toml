@@ -19,6 +19,8 @@ dependencies = [
     "sqlalchemy>=2.0,<3",
     "pypdf>=5",
     "fpdf2>=2.8",
+    "pillow>=10.1",
+    "pypdfium2>=4.30",
 ]
 
 [project.scripts]
@@ -59,6 +61,13 @@ sheets = [
 gmail = [
     "google-auth-oauthlib>=1.2",
 ]
+ocr = [
+    "onnxruntime>=1.18",
+    "rapidocr>=3.4",
+]
+tesseract = [
+    "pytesseract>=0.3.13",
+]
 
 [dependency-groups]
 dev = [
@@ -75,6 +84,9 @@ dev = [
     "langchain-mistralai>=1.2.0",
     "gspread>=6.1",
     "google-auth-oauthlib>=1.2",
+    "rapidocr>=3.4",
+    "onnxruntime>=1.18",
+    "pytesseract>=0.3.13",
 ]
 
 [build-system]

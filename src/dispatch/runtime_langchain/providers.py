@@ -47,8 +47,9 @@ PRESETS: dict[str, ProviderPreset] = {
             # Singapore. Others: https://dashscope-us.aliyuncs.com/compatible-mode/v1 (Virginia),
             # https://dashscope.aliyuncs.com/compatible-mode/v1 (Beijing). Keys are per region.
             base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-            # Model Studio documents JSON-schema structured output for current Qwen models
-            # (checked live with qwen-plus; a forced tool call worked too).
+            # JSON-schema structured output works with qwen-plus (checked live). The vision
+            # model qwen3.6-plus takes a JSON schema as plain JSON mode and ignores the
+            # schema: give it `structured_output: tool` (a forced tool call, checked live).
             structured_output="provider",
         ),
         ProviderPreset(

@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import Field
 
 from dispatch.extraction import run_template_parsers
+from dispatch.extraction.attachments import ModelInput
 from dispatch.extraction.schema import _Strict
 
 
@@ -43,7 +44,7 @@ class Triage(_Strict):
         return self.category in LOAD_CATEGORIES
 
 
-LlmTriager = Callable[[str], Awaitable[Triage]]
+LlmTriager = Callable[[str | ModelInput], Awaitable[Triage]]
 
 
 def triage_by_rules(body: str) -> tuple[Triage, str] | None:
@@ -61,7 +62,15 @@ def triage_by_rules(body: str) -> tuple[Triage, str] | None:
     return result, f"template:{name}"
 
 
-async def triage(text: str, body: str, llm: LlmTriager) -> tuple[Triage, str]:
-    """Classify an email. `text` is what the model reads (headers, body, attachment
-    text); `body` is the plain body for the template parsers. Returns (result, source)."""
-    return triage_by_rules(body) or (await llm(text), "llm")
+async def triage(
+    data: str | ModelInput | Callable[[], Awaitable[str | ModelInput]], body: str, llm: LlmTriager
+) -> tuple[Triage, str]:
+    """Classify an email. `data` is what the model reads (headers, body, attachment
+    text, maybe images), or a coroutine function building it only when the template
+    rules do not settle it; `body` is the plain body for the template parsers.
+    Returns (result, source)."""
+    if ruled := triage_by_rules(body):
+        return ruled
+    if callable(data):
+        data = await data()
+    return await llm(data), "llm"

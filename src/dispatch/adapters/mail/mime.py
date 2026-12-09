@@ -104,14 +104,15 @@ def _addresses(msg: EmailMessage, header: str) -> list[str]:
     return [addr.lower() for _, addr in getaddresses(msg.get_all(header, [])) if addr]
 
 
-def _is_attachment(part: EmailMessage) -> bool:
+def _kind(part: EmailMessage) -> str | None:
+    """'attachment', 'inline' (an image shown in the body) or None (not a file)."""
     disposition = part.get_content_disposition()
-    if disposition == "attachment":
-        return True
-    if not part.get_filename():
-        return False
-    # signature logos and pasted screenshots: inline images, not documents
-    return not (part.get_content_maintype() == "image" and disposition == "inline")
+    if part.get_content_maintype() == "image" and disposition != "attachment":
+        # pasted screenshots and signature logos; images.py tells them apart by size
+        return "inline"
+    if disposition == "attachment" or part.get_filename():
+        return "attachment"
+    return None
 
 
 def parse_message(
@@ -137,16 +138,20 @@ def parse_message(
 
     attachments = []
     for part in msg.walk():
-        if part.is_multipart() or part in (plain, html_part) or not _is_attachment(part):
+        kind = None if part.is_multipart() or part in (plain, html_part) else _kind(part)
+        if kind is None:
             continue
         content = part.get_payload(decode=True)
         if not isinstance(content, bytes) or len(content) > max_attachment_bytes:
             continue
         attachments.append(
             Attachment(
-                filename=part.get_filename() or "attachment",
+                filename=part.get_filename() or f"image.{part.get_content_subtype()}"
+                if kind == "inline"
+                else part.get_filename() or "attachment",
                 mime_type=part.get_content_type(),
                 content=content,
+                inline=kind == "inline",
             )
         )
 

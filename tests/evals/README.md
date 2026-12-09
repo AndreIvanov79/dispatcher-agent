@@ -10,6 +10,21 @@ One JSON file per case in `golden/`:
 }
 ```
 
+A case may reuse another case's document as a picture instead of text:
+
+```json
+{
+  "input": "fixtures/emails/<file>.txt",
+  "render": "screenshot",                  // or "scan": an image-only PDF
+  "expected_from": "<other case>",         // same expected fields
+  "notes": "..."
+}
+```
+
+The picture is drawn by `dispatch.testing.documents` (tables as grids, like a mail
+client shows them). The model reads it when its config says `reads_images: true`;
+otherwise the configured OCR engine turns it into text first.
+
 Rules:
 - Inputs must be anonymized (no real people, phones, emails, street addresses, MC numbers).
 - `expected` is reviewed by a person; never regenerate it from model output.

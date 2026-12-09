@@ -13,6 +13,7 @@ OpenAI-compatible providers, Alibaba Cloud among them, reject.)
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -22,6 +23,7 @@ from pydantic import BaseModel
 
 from dispatch.config import LangChainModelConfig
 from dispatch.extraction import ExtractedLoad
+from dispatch.extraction.attachments import ModelInput
 from dispatch.flows.tender import EXTRACTION_MAX_MODEL_CALLS, LlmExtractor
 from dispatch.prompts import load_prompt
 
@@ -35,6 +37,21 @@ class StructuredOutputError(RuntimeError):
 ExtractionError = StructuredOutputError  # the name the tender flow has used
 
 
+def human_message(data: str | ModelInput) -> HumanMessage:
+    """The user turn: text, or images (each with its label) followed by the text.
+    LangChain's standard image blocks; each integration converts them (ChatOpenAI to
+    `image_url` data URLs, as OpenAI-compatible providers such as Qwen expect)."""
+    if isinstance(data, str):
+        return HumanMessage(data)
+    content: list[str | dict[str, Any]] = []
+    for number, image in enumerate(data.images, 1):
+        content.append({"type": "text", "text": f"Image {number}: {image.label}"})
+        content.append({"type": "image", "base64": base64.b64encode(image.data).decode(),
+                        "mime_type": image.mime_type})  # fmt: skip
+    content.append({"type": "text", "text": data.text})
+    return HumanMessage(content=content)
+
+
 def langchain_structured[T: BaseModel](
     model: BaseChatModel,
     cfg: LangChainModelConfig,
@@ -43,17 +60,27 @@ def langchain_structured[T: BaseModel](
     *,
     agent: str,
     attempts: int = EXTRACTION_MAX_MODEL_CALLS,
-) -> Callable[[str], Awaitable[T]]:
+) -> Callable[[str | ModelInput], Awaitable[T]]:
     kwargs: dict[str, Any] = {}
     if cfg.structured_output in METHODS:
         kwargs["method"] = METHODS[cfg.structured_output]
     structured = model.with_structured_output(schema, include_raw=True, **kwargs)
     system = SystemMessage(system_prompt)
 
-    async def call(text: str) -> T:
+    async def call(data: str | ModelInput) -> T:
         error: Any = None
+        user = human_message(data)
         for _ in range(attempts):  # retry only unparseable answers
-            result = cast(dict[str, Any], await structured.ainvoke([system, HumanMessage(text)]))
+            try:
+                result = cast(dict[str, Any], await structured.ainvoke([system, user]))
+            except Exception as exc:
+                if kwargs.get("method") == "json_schema" and "json_object" in str(exc):
+                    # e.g. qwen3.6-plus: JSON schema taken as plain JSON mode, schema ignored
+                    raise StructuredOutputError(
+                        f"{agent}: {cfg.model} does not support JSON-schema output; "
+                        f"set `structured_output: tool` for it ({exc})"
+                    ) from exc
+                raise
             parsed = result["parsed"]
             if isinstance(parsed, schema):
                 return parsed

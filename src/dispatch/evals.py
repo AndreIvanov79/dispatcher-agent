@@ -3,6 +3,10 @@
     extraction: field accuracy per case and overall (target: 95%)
     intake:     classification accuracy on the labelled emails
 
+A case with "render": "screenshot" or "scan" feeds the fixture text as a picture (an
+image attachment, or an image-only PDF), so the image path is measured too: the
+model reads it when `reads_images` is set, local OCR otherwise.
+
 Each case is one model call, billed by the provider. `offline` runs the same wiring
 with scripted models (only template emails can be extracted offline).
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +24,11 @@ from pydantic import BaseModel
 
 from dispatch.config import AgentRuntime, TenantConfig
 from dispatch.extraction import ExtractedLoad
+from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.extraction.scoring import Score, score
 from dispatch.flows.structured import structured_call
 from dispatch.intake import Triage
+from dispatch.ports.mail import Attachment, MailMessage
 from dispatch.runtime_anthropic.client import make_client
 from dispatch.runtime_langchain.models import build_chat_model
 
@@ -55,7 +62,7 @@ def _caller[T: BaseModel](
     config: TenantConfig,
     runtime: AgentRuntime | None,
     offline: bool,
-) -> Callable[[str], Awaitable[T]]:
+) -> Callable[[str | ModelInput], Awaitable[T]]:
     if offline:
         from dispatch.runtime_langchain.scripted import offline_model_factory
         from dispatch.testing.fake_anthropic import FakeAnthropicAPI
@@ -88,13 +95,42 @@ async def eval_extraction(
     for path in sorted((evals_dir / "golden").glob("*.json")):
         case = json.loads(path.read_text(encoding="utf-8"))
         text = (evals_dir.parent / case["input"]).read_text(encoding="utf-8")
+        expected = case.get("expected")
+        if expected is None:  # the same document as another case, drawn as a picture
+            same = evals_dir / "golden" / f"{case['expected_from']}.json"
+            expected = json.loads(same.read_text(encoding="utf-8"))["expected"]
         try:
-            got = await call(text)
+            data: str | ModelInput = text
+            if render := case.get("render"):
+                data = await model_input(
+                    pictured(text, render), reads_images=reads_images(call), ocr=config.ocr
+                )
+            got = await call(data)
         except Exception as exc:  # one bad case must not hide the others
             report.cases.append(CaseResult(path.stem, error=f"{type(exc).__name__}: {exc}"))
             continue
-        report.cases.append(CaseResult(path.stem, score(got, case["expected"])))
+        report.cases.append(CaseResult(path.stem, score(got, expected)))
     return report
+
+
+def pictured(text: str, render: str) -> MailMessage:
+    """An email whose only content is `text` as a screenshot or a scanned PDF."""
+    from dispatch.testing.documents import scanned_pdf, text_image
+
+    attachment = (
+        Attachment(filename="tender.png", mime_type="image/png", content=text_image(text))
+        if render == "screenshot"
+        else Attachment(filename="tender.pdf", mime_type="application/pdf",
+                        content=scanned_pdf(text))
+    )  # fmt: skip
+    return MailMessage(
+        message_id=f"<eval-{render}@example>",
+        sender="tenders@example.com",
+        subject="",
+        body_text="",
+        received_at=datetime(2026, 12, 1, tzinfo=UTC),
+        attachments=[attachment],
+    )
 
 
 async def eval_intake(
