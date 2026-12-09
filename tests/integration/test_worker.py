@@ -13,6 +13,7 @@ import pytest
 from dispatch.adapters.messaging.telegram import TelegramBot, keyboard, who_wrote
 from dispatch.adapters.mock.mail import MockMailbox
 from dispatch.config import InboxSettings
+from dispatch.domain import Load
 from dispatch.flows.base import RunOutcome
 from dispatch.flows.inbound import InboundServices
 from dispatch.flows.tender_graph import open_flow
@@ -338,3 +339,71 @@ async def test_recent_check_continues_a_run_that_stopped(
     monkeypatch.setattr(world.worker.flow, "process", process)
     assert await world.worker.check_recent() == {"continued": 1}
     assert len(continued) == 1
+
+
+# --- the same shipment in a new email -----------------------------------------------
+
+PICKUP = "*03/31/2025 07:00:00 EASTERN TIME*"
+
+
+def resent(message_id: str, *, pickup: str = PICKUP) -> MailMessage:
+    body = fixture_text("tender_starred_anon.txt").replace(PICKUP, pickup)
+    return make_email(body, message_id)
+
+
+async def loads_of(world: World) -> list[Load]:
+    return await world.worker.flow.providers.storage.find(LoadQuery())
+
+
+async def test_a_resent_tender_is_the_same_load(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    world.mailbox.inbox.append(resent("<tender-2@example>"))
+    assert await world.worker.poll_mail_once() == 1
+    assert len(await loads_of(world)) == 1
+    assert len(cards_sent(tg)) == 1  # no second set of approvals
+    assert len(tg.sent("sendDocument")) == 2  # the first card only (Anna and the group)
+    assert str(tg.sent("sendMessage")[-1]["text"]).startswith(
+        "♻️ Load 30100001 came again, nothing new"
+    )
+    record = world.db.get_message("test", "<tender-2@example>")
+    assert record is not None and record.status == "done"
+
+
+async def test_a_revised_tender_updates_the_unanswered_load(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    world.mailbox.inbox.append(
+        resent("<tender-2@example>", pickup="*04/01/2025 07:00:00 EASTERN TIME*")
+    )
+    assert await world.worker.poll_mail_once() == 1
+    (load,) = await loads_of(world)
+    assert load.origin is not None and load.origin.appointment is not None
+    assert f"{load.origin.appointment.start:%m/%d}" == "04/01"
+    notice = str(tg.sent("sendMessage")[-1]["text"])
+    assert (
+        notice
+        == "♻️ Load 30100001 updated from a new email: pickup Mon 03/31 07:00 → Tue 04/01 07:00"
+    )
+    updated = tg.sent("sendDocument")[-1]
+    assert "Load updated" in updated["caption"] and "04/01" in updated["caption"]
+    assert [d.kind for d in load.documents].count("load_sheet") == 2  # a fresh sheet
+    assert len(cards_sent(tg)) == 1
+
+
+async def test_an_answered_load_is_left_as_agreed(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = cards_sent(tg)
+    tg.press(ANNA, dict(tg.buttons(desk))["✅ Approve"], desk)  # the tender is accepted
+    await world.worker.poll_telegram_once()
+    world.mailbox.inbox.append(
+        resent("<tender-2@example>", pickup="*04/01/2025 07:00:00 EASTERN TIME*")
+    )
+    assert await world.worker.poll_mail_once() == 1
+    (load,) = await loads_of(world)
+    assert load.origin is not None and load.origin.appointment is not None
+    assert f"{load.origin.appointment.start:%m/%d}" == "03/31"
+    notice = str(tg.sent("sendMessage")[-1]["text"])
+    assert notice.startswith("♻️ New email about load 30100001 (tender accepted) differs: pickup")
+    assert "The load was not changed" in notice

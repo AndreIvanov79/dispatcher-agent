@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from dispatch.adapters.documents.pdf import PdfDocuments
 from dispatch.config import OcrSettings
+from dispatch.domain import Load
 from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.flows.tender import TenderContext
 from dispatch.infra.document_store import LocalDocumentStore
@@ -101,13 +102,19 @@ async def assign(ctx: TenderContext, services: InboundServices, load_id: str) ->
 
 
 async def store_documents(
-    ctx: TenderContext, services: InboundServices, msg: MailMessage, load_id: str
+    ctx: TenderContext,
+    services: InboundServices,
+    msg: MailMessage,
+    load_id: str,
+    *,
+    refresh: bool = False,
 ) -> None:
-    """Keep the email's attachments and a fresh load sheet with the load."""
+    """Keep the email's attachments and a fresh load sheet with the load. A load that
+    already has a sheet gets a new one only with `refresh` (its data changed)."""
     store = services.document_store
     repo = ctx.providers.storage
     load = await repo.get(load_id)
-    if store is None or any(d.kind == "load_sheet" for d in load.documents):
+    if store is None or (not refresh and any(d.kind == "load_sheet" for d in load.documents)):
         return
     tenant = ctx.config.tenant_id
     refs = []
@@ -135,13 +142,50 @@ async def notify_new_load(
     if idempotency.get(key):
         return
     load = await ctx.providers.storage.get(load_id)
-    sheet = None
+    await services.notifier.new_load(load, await _latest_sheet(services, load), category)
+    idempotency.put(key, "sent")
+
+
+async def _latest_sheet(services: InboundServices, load: Load) -> RenderedDocument | None:
     ref = next((d for d in reversed(load.documents) if d.kind == "load_sheet"), None)
-    if ref is not None and services.document_store is not None:
-        content = await services.document_store.get(ref)
-        sheet = RenderedDocument(kind="load_sheet", filename=ref.filename,
-                                 mime_type=ref.mime_type, content=content)  # fmt: skip
-    await services.notifier.new_load(load, sheet, category)
+    if ref is None or services.document_store is None:
+        return None
+    content = await services.document_store.get(ref)
+    return RenderedDocument(kind="load_sheet", filename=ref.filename,
+                            mime_type=ref.mime_type, content=content)  # fmt: skip
+
+
+async def repeat(
+    ctx: TenderContext,
+    services: InboundServices,
+    idempotency: IdempotencyStore,
+    msg: MailMessage,
+    load_id: str,
+    changes: list[str],
+    *,
+    updated: bool,
+) -> None:
+    """A shipment that came again: no second load. People hear what changed; an updated
+    load gets a fresh sheet and card, an answered one is left as agreed."""
+    key = f"{ctx.config.tenant_id}:repeat:{msg.message_id}"
+    if idempotency.get(key):
+        return
+    repo = ctx.providers.storage
+    load = await repo.get(load_id)
+    name = load.refs.shipment_id or load.id
+    if not changes:
+        text = f"♻️ Load {name} came again, nothing new: {msg.subject}\nfrom {msg.sender}"
+    elif updated:
+        text = f"♻️ Load {name} updated from a new email: " + "; ".join(changes)
+    else:
+        status = load.status.value.replace("_", " ")
+        text = (f"♻️ New email about load {name} ({status}) differs: " + "; ".join(changes)
+                + ".\nThe load was not changed: settle it with the shipper.")  # fmt: skip
+    await services.notifier.notice(text, load)
+    if updated and changes:
+        await store_documents(ctx, services, msg, load_id, refresh=True)
+        load = await repo.get(load_id)
+        await services.notifier.new_load(load, await _latest_sheet(services, load), "updated")
     idempotency.put(key, "sent")
 
 

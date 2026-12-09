@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from dispatch.config import OcrSettings, TenantConfig
-from dispatch.domain import Direction, LoadStatus, SourceRef, transition
+from dispatch.domain import Direction, Load, LoadStatus, SourceRef, transition
+from dispatch.domain.repeats import merge_repeat, same_shipment
 from dispatch.extraction import ExtractedLoad, is_complete, run_template_parsers, to_load
 from dispatch.extraction.attachments import (
     DocumentText,
@@ -71,8 +72,12 @@ def render_email(msg: MailMessage) -> str:
     return render_message(msg)
 
 
-async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> dict[str, str]:
-    """Email → stored load in status PARSED. Template parsers first, the LLM otherwise."""
+async def extract(
+    ctx: TenderContext, msg: MailMessage, llm: LlmExtractor
+) -> dict[str, str | bool | list[str]]:
+    """Email → stored load in status PARSED. Template parsers first, the LLM otherwise.
+    A shipment already stored (a resent or revised tender) is not stored twice: the
+    result names that load and carries `repeat_changes` (see domain.repeats)."""
     repo = ctx.providers.storage
     existing = await repo.find(LoadQuery(source_message_id=msg.message_id, limit=1))
     if existing:  # the same email delivered twice must not create a second load
@@ -98,12 +103,28 @@ async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> di
             received_at=msg.received_at,
         ),
     )
-    stored = await repo.upsert(transition(load, LoadStatus.PARSED))
-    return {
-        "load_id": stored.id,
+    values: dict[str, str | bool | list[str]] = {
         "document_type": extracted.document_type,
         "extraction_source": source,
     }
+    earlier = await _same_shipment(ctx, load)
+    if earlier is not None:
+        repeat = merge_repeat(earlier, load)
+        if repeat.updated:
+            await repo.upsert(repeat.load, expected_version=earlier.version)
+        return {**values, "load_id": earlier.id, "repeat_changes": repeat.changes,
+                "repeat_updated": repeat.updated}  # fmt: skip
+    stored = await repo.upsert(transition(load, LoadStatus.PARSED))
+    return {**values, "load_id": stored.id}
+
+
+async def _same_shipment(ctx: TenderContext, load: Load) -> Load | None:
+    if not load.refs.shipment_id:
+        return None
+    found = await ctx.providers.storage.find(LoadQuery(shipment_id=load.refs.shipment_id))
+    return next(
+        (s for s in sorted(found, key=lambda s: s.created_at) if same_shipment(s, load)), None
+    )
 
 
 def _template(body: str, docs: list[DocumentText]) -> tuple[str, ExtractedLoad] | None:

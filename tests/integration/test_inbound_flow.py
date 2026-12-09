@@ -64,10 +64,13 @@ async def test_dispatchers_take_turns(tmp_path: Path) -> None:
     async with open_flow(
         config(), state_url="memory", offline=True, services=services(tmp_path)
     ) as flow:
-        names = [
-            (await flow.process(f"t{i}", tender(f"<m{i}@x>"))).values["assigned_dispatcher"]
-            for i in range(3)
-        ]
+        names = []
+        for i in range(3):  # three shipments (one resent would stay with its dispatcher)
+            email = tender(f"<m{i}@x>")
+            email = email.model_copy(
+                update={"body_text": email.body_text.replace("30100001", f"3010000{i}")}
+            )
+            names.append((await flow.process(f"t{i}", email)).values["assigned_dispatcher"])
     assert names == ["Anna", "Boris", "Anna"]
 
 

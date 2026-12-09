@@ -31,6 +31,7 @@ CATEGORY_TITLES = {
     "load_tender": "New load tender",
     "load_offer": "New load offer",
     "rate_confirmation": "Rate confirmation",
+    "updated": "Load updated",
 }
 DECISION_LABELS = {"approve": "✅ Approve", "reject": "❌ Reject"}
 DECIDED = {"approve": "✅ Approved", "reject": "❌ Rejected", "edit": "✏️ Edited"}

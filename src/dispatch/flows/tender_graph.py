@@ -71,6 +71,8 @@ VALUES = (
     "load_id",
     "document_type",
     "extraction_source",
+    "repeat_changes",
+    "repeat_updated",
     "tender_decision",
     "desk_summary",
     "posting_summary",
@@ -98,6 +100,8 @@ class TenderState(TypedDict, total=False):
     load_id: str | None
     document_type: str | None
     extraction_source: str | None
+    repeat_changes: list[str] | None  # set when the shipment was already stored
+    repeat_updated: bool | None
     tender_decision: str | None
     desk_summary: str | None
     posting_summary: str | None
@@ -309,6 +313,21 @@ class TenderFlow:
             values = await tender.extract(ctx, email_of(state), llm_extract)
             return TenderState(**values)  # type: ignore[typeddict-item]
 
+        def after_extract_step(state: TenderState) -> str:
+            return "repeat" if state.get("repeat_changes") is not None else "assign"
+
+        async def repeat(state: TenderState) -> TenderState:
+            await inbound.repeat(
+                ctx,
+                services,
+                self.idempotency,
+                email_of(state),
+                state["load_id"] or "",
+                state.get("repeat_changes") or [],
+                updated=bool(state.get("repeat_updated")),
+            )
+            return {}
+
         async def assign(state: TenderState) -> TenderState:
             values = await inbound.assign(ctx, services, state["load_id"] or "")
             return TenderState(**values)  # type: ignore[typeddict-item]
@@ -342,12 +361,13 @@ class TenderFlow:
         graph = StateGraph(TenderState)
         for name, node in (("intake", intake), ("notice", notice), ("extract", extract),
                            ("assign", assign), ("documents", documents), ("notify", notify),
-                           ("price", price)):  # fmt: skip
+                           ("price", price), ("repeat", repeat)):  # fmt: skip
             graph.add_node(name, node)
         graph.add_edge(START, "intake")
         graph.add_conditional_edges("intake", after_intake, ["extract", "notice", END])
         graph.add_edge("notice", END)
-        graph.add_edge("extract", "assign")
+        graph.add_conditional_edges("extract", after_extract_step, ["assign", "repeat"])
+        graph.add_edge("repeat", END)
         graph.add_edge("assign", "documents")
         graph.add_edge("documents", "notify")
         graph.add_conditional_edges("notify", after_extract, ["price", END])
