@@ -13,7 +13,7 @@ from collections.abc import Iterator
 import pytest
 from dotenv import load_dotenv
 
-from dispatch.adapters.storage.gsheets import SCOPES, GoogleSheetsLoadRepository
+from dispatch.adapters.storage.gsheets import SCOPES, GoogleSheetsLoadRepository, not_found, refused
 from dispatch.domain import Direction, Load, LoadRefs, LoadStatus, transition
 from dispatch.ports.base import ConflictError
 from dispatch.ports.storage import LoadQuery
@@ -31,7 +31,12 @@ def repository() -> Iterator[GoogleSheetsLoadRepository]:
         pytest.skip("DISPATCH_TEST_SHEET_ID and GOOGLE_APPLICATION_CREDENTIALS not set")
     import gspread
 
-    spreadsheet = gspread.service_account(filename=CREDS, scopes=SCOPES).open_by_key(SHEET_ID)
+    try:
+        spreadsheet = gspread.service_account(filename=CREDS, scopes=SCOPES).open_by_key(SHEET_ID)
+    except PermissionError as exc:
+        pytest.fail(refused(exc.__cause__ or exc, CREDS), pytrace=False)
+    except gspread.exceptions.SpreadsheetNotFound:
+        pytest.fail(not_found("DISPATCH_TEST_SHEET_ID", CREDS), pytrace=False)
     tab = spreadsheet.add_worksheet(f"dispatch-test-{uuid.uuid4().hex[:6]}", rows=20, cols=30)
     try:
         yield GoogleSheetsLoadRepository(SHEET_ID, tenant_id="live", worksheet=tab.title)

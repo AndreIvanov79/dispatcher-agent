@@ -3,11 +3,21 @@ with people, so their columns, cells and hand-typed rows must survive."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 from dispatch.adapters.storage.gsheets import GoogleSheetsLoadRepository, a1
 from dispatch.domain import Address, Direction, Facility, Load, LoadRefs, Stop, StopType
-from dispatch.ports.base import ConflictError, ProviderUnavailableError
+from dispatch.ports.base import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    ProviderUnavailableError,
+)
 from dispatch.ports.storage import LoadQuery
 from tests.sheets_fake import FakeAPIError, FakeWorksheet
 
@@ -131,3 +141,66 @@ async def test_missing_credentials_are_explained(monkeypatch: pytest.MonkeyPatch
     )
     with pytest.raises(ValueError, match="DISPATCH_TEST_CREDS"):
         await r.find(LoadQuery())
+
+
+def refusing_google(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: dict[str, Any]) -> None:
+    import gspread
+
+    key = tmp_path / "key.json"
+    account = "dispatch@demo-project.iam.gserviceaccount.com"
+    key.write_text(json.dumps({"project_id": "demo-project", "client_email": account}))
+    monkeypatch.setenv("DISPATCH_TEST_CREDS", str(key))
+    response = SimpleNamespace(status_code=403, json=lambda: {"error": error})
+
+    class Refused(Exception):
+        def __init__(self) -> None:
+            super().__init__("403")
+            self.response = response
+
+    def refuse(_: str) -> None:
+        raise PermissionError from Refused()
+
+    client = SimpleNamespace(open_by_key=refuse)
+    monkeypatch.setattr(gspread, "service_account", lambda **_: client)
+
+
+def sheets(**options: Any) -> GoogleSheetsLoadRepository:
+    return GoogleSheetsLoadRepository(
+        "sheet-id", tenant_id=TENANT, credentials_env="DISPATCH_TEST_CREDS", **options
+    )
+
+
+async def test_a_disabled_api_says_where_to_enable_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    refusing_google(monkeypatch, tmp_path, {
+        "message": "Google Sheets API has not been used in project 123 before or it is disabled.",
+        "details": [{"reason": "SERVICE_DISABLED"}],
+    })  # fmt: skip
+    with pytest.raises(AuthenticationError, match=r"sheets.googleapis.com\?project=demo-project"):
+        await sheets().find(LoadQuery())
+
+
+async def test_an_unshared_sheet_names_the_account_to_share_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    refusing_google(monkeypatch, tmp_path, {"message": "The caller does not have permission"})
+    with pytest.raises(AuthenticationError, match="share it with dispatch@demo-project"):
+        await sheets().find(LoadQuery())
+
+
+async def test_a_missing_sheet_names_every_likely_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import gspread
+
+    refusing_google(monkeypatch, tmp_path, {})
+
+    def missing(_: str) -> None:
+        raise gspread.exceptions.SpreadsheetNotFound
+
+    monkeypatch.setattr(
+        gspread, "service_account", lambda **_: SimpleNamespace(open_by_key=missing)
+    )
+    with pytest.raises(NotFoundError, match=r"deleted, the id is wrong.*shared with dispatch@demo"):
+        await sheets().find(LoadQuery())

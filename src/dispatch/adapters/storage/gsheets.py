@@ -22,10 +22,12 @@ but cannot close it. Writes in one process are serialized; run one worker per sh
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from pydantic import ValidationError
@@ -34,6 +36,7 @@ from dispatch.adapters.storage.sheets_layout import SYSTEM_COLUMNS, Layout, layo
 from dispatch.domain import Load
 from dispatch.domain.models import utcnow
 from dispatch.ports.base import (
+    AuthenticationError,
     Capability,
     ConflictError,
     NotFoundError,
@@ -200,10 +203,21 @@ class GoogleSheetsLoadRepository:
                 "(path to a Google service-account JSON key)"
             )
         client = gspread.service_account(filename=path, scopes=SCOPES)
-        spreadsheet = self._call(client.open_by_key, self.spreadsheet_id)
-        if self.worksheet_name:
-            return self._call(spreadsheet.worksheet, self.worksheet_name)
-        return spreadsheet.sheet1
+        try:
+            spreadsheet = self._call(client.open_by_key, self.spreadsheet_id)
+            if self.worksheet_name:
+                return self._call(spreadsheet.worksheet, self.worksheet_name)
+            return self._call(lambda: spreadsheet.sheet1)
+        except PermissionError as exc:  # gspread's answer to a 403 on open_by_key
+            raise AuthenticationError(refused(exc.__cause__ or exc, path)) from exc
+        except gspread.exceptions.SpreadsheetNotFound as exc:
+            raise NotFoundError(not_found(str(self.spreadsheet_id), path)) from exc
+        except gspread.exceptions.WorksheetNotFound as exc:
+            raise NotFoundError(f"the spreadsheet has no tab {self.worksheet_name!r}") from exc
+        except gspread.exceptions.APIError as exc:
+            if exc.response.status_code in (401, 403):
+                raise AuthenticationError(refused(exc, path)) from exc
+            raise
 
     def _read(self) -> tuple[list[list[str]], dict[str, int]]:
         """All rows (1-based: rows[0] is the header) and header → column index.
@@ -277,6 +291,45 @@ class GoogleSheetsLoadRepository:
             f"GoogleSheetsLoadRepository(spreadsheet_id={self.spreadsheet_id!r}, "
             f"worksheet={self.worksheet_name!r}, tenant_id={self.tenant_id!r})"
         )
+
+
+def refused(error: BaseException, key_path: str) -> str:
+    """Why Google refused the service account, and what a person should do about it."""
+    response = getattr(error, "response", None)
+    try:
+        body = response.json().get("error", {}) if response is not None else {}
+    except (ValueError, AttributeError):
+        body = {}
+    message = str(body.get("message") or error or "permission denied")
+    reasons = {d.get("reason") for d in body.get("details", []) if isinstance(d, dict)}
+    key = _key_facts(key_path)
+    if "SERVICE_DISABLED" in reasons or "has not been used" in message or "disabled" in message:
+        project = key.get("project_id", "")
+        return (
+            f"the Google Sheets API is turned off in Google Cloud project {project or '(the key)'}"
+            ": enable it at https://console.cloud.google.com/apis/library/sheets.googleapis.com"
+            + (f"?project={project}" if project else "")
+            + " and retry in a few minutes"
+        )
+    who = key.get("client_email", "the service account")
+    return f"Google refused access to the spreadsheet ({message}): share it with {who} as Editor"
+
+
+def not_found(spreadsheet_id: str, key_path: str) -> str:
+    who = _key_facts(key_path).get("client_email", "the service account")
+    return (
+        f"spreadsheet {spreadsheet_id} not found: it was deleted, the id is wrong (take it from"
+        f" the sheet URL), or it is not shared with {who} (share it as Editor)"
+    )
+
+
+def _key_facts(path: str) -> dict[str, str]:
+    """The project and account email from a service-account key, nothing secret."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: str(data[k]) for k in ("project_id", "client_email") if data.get(k)}
 
 
 assert set(SYSTEM_COLUMNS) == {"load_id", "version", "updated_at", "data"}
