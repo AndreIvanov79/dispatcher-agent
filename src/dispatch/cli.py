@@ -6,6 +6,8 @@
     dispatch-spike mail auth --client-secret ~/keys/client_secret.json   # Gmail consent
     dispatch-spike mail check                                            # list new mail
     dispatch-spike worker [--once]           # the service: mail → loads → Telegram cards
+        --label NAME | --all-mail            #   only one label, or the whole inbox
+        --scan new | recent [--days 7]       #   new mail only, or the last days + check
     dispatch-spike telegram me               # check the bot token
     dispatch-spike telegram ids              # who wrote to the bot: lines for .env
     dispatch-spike eval extraction|intake    # accuracy on the golden set (paid calls)
@@ -29,7 +31,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from dispatch.config import ProviderConfig, TenantConfig
+from dispatch.config import InboxSettings, ProviderConfig, TenantConfig
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.tender_graph import open_flow
 from dispatch.ports.base import AuthenticationError, Port
@@ -147,10 +149,57 @@ async def _mail_auth(args: argparse.Namespace, settings: Settings, config: Tenan
     print("the client JSON is no longer needed here: keep it outside the project")
 
 
+def _inbox_flags(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("which mail (overrides the tenant's `inbox` section)")
+    which = group.add_mutually_exclusive_group()
+    which.add_argument("--label", help="only mail with this Gmail label / in this IMAP folder")
+    which.add_argument(
+        "--all-mail", action="store_true", help="the whole inbox, even if a label is configured"
+    )
+    group.add_argument(
+        "--scan",
+        choices=["new", "recent"],
+        help="new: only mail after the first start; recent: the last --days, checked "
+        "for missed or unfinished emails",
+    )
+    group.add_argument("--days", type=int, help="days for --scan recent (default 7)")
+
+
+def _with_inbox_flags(args: argparse.Namespace, config: TenantConfig) -> TenantConfig:
+    update: dict[str, Any] = {}
+    if getattr(args, "label", None):
+        update["label"] = args.label
+    if getattr(args, "all_mail", False):
+        update["label"] = None
+    if getattr(args, "scan", None):
+        update["scan"] = args.scan
+    if getattr(args, "days", None):
+        update["recent_days"] = args.days
+    if not update:
+        return config
+    inbox = InboxSettings.model_validate({**config.inbox.model_dump(), **update})
+    return config.model_copy(update={"inbox": inbox})
+
+
+def _describe_inbox(inbox: InboxSettings, since: datetime) -> str:
+    where = f"label {inbox.label!r}" if inbox.label else "the whole inbox"
+    if inbox.scan == "recent":
+        return f"{where}, the last {inbox.recent_days} days (checked for missed or unfinished)"
+    return f"{where}, mail after {since:%Y-%m-%d %H:%M} UTC (the worker's first start)"
+
+
 async def _mail_check(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.infra.system_db import SystemDB
+    from dispatch.worker import START_COUNTER, mail_since
+
     pc = _mail_config(config, args.provider)
     box = create_adapter(Port.MAIL, pc, tenant_id=config.tenant_id)
-    messages = await box.list_unprocessed(limit=args.limit)
+    inbox, db = config.inbox, SystemDB(settings.system_db_url)
+    since = await mail_since(inbox, db, config.tenant_id, record=False)  # changes nothing
+    print(f"reading {_describe_inbox(inbox, since)}")
+    if inbox.scan == "new" and not db.get_counter(config.tenant_id, START_COUNTER):
+        print("  (the worker has not started yet: it will read mail from its first start)")
+    messages = await box.list_unprocessed(limit=args.limit, since=since, label=inbox.label)
     print(f"{len(messages)} unprocessed message(s) in {pc.provider} (nothing was changed):")
     for m in messages:
         files = ", ".join(a.filename for a in m.attachments)
@@ -159,15 +208,20 @@ async def _mail_check(args: argparse.Namespace, settings: Settings, config: Tena
 
 
 async def _worker(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
-    from dispatch.worker import open_worker
+    from dispatch.worker import mail_since, open_worker
 
     async with open_worker(config, settings, offline=args.offline) as worker:
         if args.once:
             count = await worker.poll_mail_once()
             print(f"processed {count} email(s)")
+            if worker.inbox.scan == "recent":
+                found = dict(await worker.check_recent()) or "all handled"
+                print(f"checked the last {worker.inbox.recent_days} days: {found}")
             return
         bot = "Telegram on" if worker.bot else "no Telegram (providers.messaging)"
         print(f"worker for {config.tenant_id}: mail every {worker.poll_seconds:g} s, {bot}")
+        since = await mail_since(worker.inbox, worker.db, config.tenant_id, record=False)
+        print(f"reading {_describe_inbox(worker.inbox, since)}")
         await worker.run()
 
 
@@ -263,10 +317,12 @@ def main(argv: list[str] | None = None) -> None:
     check = mail_sub.add_parser("check", help="list unprocessed mail without marking it")
     check.add_argument("--provider", help="gmail | imap (default: the tenant's first)")
     check.add_argument("--limit", type=int, default=20)
+    _inbox_flags(check)
 
     worker = sub.add_parser("worker", help="run the service: mail, loads, Telegram")
     worker.add_argument("--once", action="store_true", help="one mail pass, then exit")
     worker.add_argument("--offline", action="store_true", help="scripted models, no API calls")
+    _inbox_flags(worker)
 
     telegram = sub.add_parser("telegram", help="Telegram bot checks")
     telegram_sub = telegram.add_subparsers(dest="telegram_command", required=True)
@@ -283,7 +339,7 @@ def main(argv: list[str] | None = None) -> None:
     load_dotenv(override=False)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
     settings = Settings()
-    config = TenantConfig.from_yaml(settings.resolved_tenant_config())
+    config = _with_inbox_flags(args, TenantConfig.from_yaml(settings.resolved_tenant_config()))
     command = args.command
     if command in ("mail", "telegram"):
         command = f"{command} {getattr(args, f'{command}_command')}"

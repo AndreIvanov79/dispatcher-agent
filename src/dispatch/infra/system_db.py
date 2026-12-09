@@ -226,6 +226,22 @@ class SystemDB:
             ).one_or_none()
         return InboundRecord.model_validate(row._asdict()) if row else None
 
+    def messages_by_ref(self, tenant_id: str, refs: list[str]) -> dict[str, InboundRecord]:
+        """Recorded emails by their mailbox id (`provider_ref`)."""
+        found: dict[str, InboundRecord] = {}
+        with self.engine.connect() as conn:
+            for start in range(0, len(refs), 500):  # bounded IN lists
+                rows = conn.execute(
+                    select(inbound_messages).where(
+                        (inbound_messages.c.tenant_id == tenant_id)
+                        & inbound_messages.c.provider_ref.in_(refs[start : start + 500])
+                    )
+                )
+                for row in rows:
+                    record = InboundRecord.model_validate(row._asdict())
+                    found[str(row.provider_ref)] = record
+        return found
+
     async def aclaim_message(
         self, tenant_id: str, message_id: str, *, provider_ref: str | None = None
     ) -> InboundRecord | None:

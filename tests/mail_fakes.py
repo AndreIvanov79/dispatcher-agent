@@ -6,6 +6,7 @@ import base64
 import imaplib
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from typing import Any
@@ -73,6 +74,7 @@ class FakeGmail:
         self.search_ignores_label = False  # a search that fails to exclude processed mail
         self.sent: list[dict[str, Any]] = []
         self.queries: list[str] = []
+        self.page_size: int | None = None  # results per page of messages.list
         self.gets = 0
 
     def add(self, gmail_id: str, raw: bytes, *, internal_ms: int = 1_765_101_600_000) -> None:
@@ -115,8 +117,13 @@ class FakeGmail:
                 {"id": i, "threadId": m.thread_id}
                 for i, m in sorted(self.messages.items(), key=lambda kv: -kv[1].internal_ms)
                 if self.search_ignores_label or not (m.labels & excluded)
-            ][: int(request.url.params["maxResults"])]
-            return httpx.Response(200, json={"messages": ids} if ids else {})
+            ]
+            start = int(request.url.params.get("pageToken", 0))
+            size = min(int(request.url.params["maxResults"]), self.page_size or 500)
+            body: dict[str, Any] = {"messages": ids[start : start + size]} if ids else {}
+            if start + size < len(ids):
+                body["nextPageToken"] = str(start + size)
+            return httpx.Response(200, json=body)
         if (method, path) == ("POST", "/messages/send"):
             body = json.loads(request.content)
             self.sent.append(body)
@@ -149,10 +156,15 @@ def _q(name: str) -> str:
 # --- IMAP ----------------------------------------------------------------------------
 
 
+def internaldate(seconds_ago: float = 3600) -> str:
+    """IMAP INTERNALDATE, quoted, for a moment `seconds_ago` before now."""
+    return imaplib.Time2Internaldate(time.time() - seconds_ago)
+
+
 @dataclass
 class ImapMessage:
     raw: bytes
-    internaldate: str = '"07-Dec-2026 10:00:00 +0000"'
+    internaldate: str = field(default_factory=internaldate)
     flags: set[str] = field(default_factory=set)
 
 
@@ -216,6 +228,13 @@ class FakeImapConnection:
                 wanted = criteria[criteria.index("HEADER") + 2].strip('"')
                 uids = [u for u in uids if f"Message-ID: {wanted}".encode() in box[u].raw]
             return "OK", [" ".join(map(str, uids)).encode()]
+        if command == "FETCH" and args[1] == "(INTERNALDATE)":
+            lines = [
+                f"{n} (UID {u} INTERNALDATE {box[int(u)].internaldate})".encode()
+                for n, u in enumerate(str(args[0]).split(","), 1)
+                if int(u) in box
+            ]
+            return "OK", lines
         uid = int(args[0])
         if command == "FETCH":
             msg = box.get(uid)

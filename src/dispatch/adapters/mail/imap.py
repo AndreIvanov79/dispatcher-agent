@@ -11,7 +11,9 @@ password), and SMTP for sending.
             folder: INBOX
             smtp_host: smtp.example.com        # optional: enables sending
 
-Processed mail gets the keyword `$DispatchProcessed` (or moves to `processed_folder`).
+The tenant's `inbox.label` names another folder to read instead of `folder` (Gmail
+labels are IMAP folders). Processed mail gets the keyword `$DispatchProcessed` (or
+moves to `processed_folder`).
 Messages are read with BODY.PEEK, so nothing is marked as read. imaplib is blocking:
 each call opens a connection in a worker thread, which is simple and survives
 dropped connections; polling every 30-60 seconds makes the cost negligible.
@@ -23,6 +25,7 @@ import asyncio
 import imaplib
 import logging
 import os
+import re
 import smtplib
 import ssl
 import time
@@ -104,11 +107,22 @@ class ImapMailbox:
         self.max_attachment_bytes = max_attachment_mb * 1024 * 1024
         self.timeout = timeout
         self._connect = connect
+        self._folders: dict[str, str] = {}  # provider_ref → folder it was read from
 
     # --- port ------------------------------------------------------------------------
 
-    async def list_unprocessed(self, limit: int = 50) -> list[MailMessage]:
-        return await asyncio.to_thread(self._list, limit)
+    async def list_unprocessed(
+        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+    ) -> list[MailMessage]:
+        return await asyncio.to_thread(self._list, limit, since, label)
+
+    async def list_refs(
+        self, *, since: datetime, label: str | None = None, limit: int = 2000
+    ) -> list[str]:
+        return await asyncio.to_thread(self._refs, since, label, limit)
+
+    async def fetch(self, provider_ref: str, *, label: str | None = None) -> MailMessage | None:
+        return await asyncio.to_thread(self._fetch_ref, provider_ref, label)
 
     async def mark_processed(self, message: MailMessage) -> None:
         await asyncio.to_thread(self._mark, message)
@@ -125,7 +139,7 @@ class ImapMailbox:
         return self._username or _env(self.username_env, "IMAP username")
 
     @contextmanager
-    def _session(self) -> Iterator[tuple[Any, str]]:
+    def _session(self, folder: str | None = None) -> Iterator[tuple[Any, str]]:
         """A logged-in connection with the folder selected, and its UIDVALIDITY."""
         try:
             conn = self._connect() if self._connect else self._open()
@@ -136,7 +150,8 @@ class ImapMailbox:
                 conn.login(self.username, _env(self.password_env, "IMAP password"))
             except imaplib.IMAP4.error as exc:
                 raise AuthenticationError(f"IMAP login to {self.host} failed: {exc}") from exc
-            _ok(conn.select(_quote(self.folder)), f"SELECT {self.folder}")
+            folder = folder or self.folder
+            _ok(conn.select(_quote(folder)), f"SELECT {folder}")
             _, validity = conn.response("UIDVALIDITY")
             yield conn, (validity[0].decode() if validity and validity[0] else "0")
         except (OSError, imaplib.IMAP4.abort) as exc:
@@ -149,21 +164,51 @@ class ImapMailbox:
         context = ssl.create_default_context()
         return imaplib.IMAP4_SSL(self.host, self.port, ssl_context=context, timeout=self.timeout)
 
-    def _list(self, limit: int) -> list[MailMessage]:
-        since = (datetime.now(UTC) - timedelta(days=self.since_days)).strftime("%d-%b-%Y")
-        with self._session() as (conn, validity):
+    def _search(self, conn: Any, since: datetime, *criteria: str) -> list[str]:
+        """UIDs received since then. SEARCH SINCE counts whole days, so the exact
+        moment is checked on INTERNALDATE, fetched alone (no message bodies)."""
+        data = _ok(conn.uid("SEARCH", None, "SINCE", f"{since:%d-%b-%Y}", *criteria), "SEARCH")
+        uids = [u.decode() for u in ((data[0] or b"").split() if data else [])]
+        if not uids:
+            return []
+        dates = _ok(conn.uid("FETCH", ",".join(uids), "(INTERNALDATE)"), "FETCH INTERNALDATE")
+        received: dict[str, datetime] = {}
+        for line in dates:
+            line = line[0] if isinstance(line, tuple) else line
+            uid = re.search(rb"UID (\d+)", line) if isinstance(line, bytes) else None
+            parsed = imaplib.Internaldate2tuple(line) if uid else None
+            if uid and parsed:
+                received[uid.group(1).decode()] = datetime.fromtimestamp(time.mktime(parsed), UTC)
+        return [u for u in uids if u not in received or received[u] >= since]
+
+    def _list(self, limit: int, since: datetime | None, label: str | None) -> list[MailMessage]:
+        since = since or datetime.now(UTC) - timedelta(days=self.since_days)
+        folder = label or self.folder
+        with self._session(folder) as (conn, validity):
             self._check_keywords(conn)
-            data = _ok(
-                conn.uid("SEARCH", None, "SINCE", since, "UNKEYWORD", self.processed_keyword),
-                "SEARCH",
-            )
-            uids = (data[0] or b"").split() if data else []
+            uids = self._search(conn, since, "UNKEYWORD", self.processed_keyword)
             messages = []
             for uid in uids[-limit:]:  # the newest `limit`, processed oldest first
-                message = self._fetch(conn, validity, uid.decode())
+                message = self._fetch(conn, validity, uid)
                 if message is not None:
+                    self._folders[f"{validity}:{uid}"] = folder
                     messages.append(message)
         return sorted(messages, key=lambda m: m.received_at)
+
+    def _refs(self, since: datetime, label: str | None, limit: int) -> list[str]:
+        with self._session(label) as (conn, validity):
+            return [f"{validity}:{uid}" for uid in self._search(conn, since)[-limit:]]
+
+    def _fetch_ref(self, provider_ref: str, label: str | None) -> MailMessage | None:
+        ref_validity, _, uid = provider_ref.partition(":")
+        folder = label or self.folder
+        with self._session(folder) as (conn, validity):
+            if not uid or ref_validity != validity:
+                return None  # the folder was rebuilt: the ref no longer points anywhere
+            message = self._fetch(conn, validity, uid)
+        if message is not None:
+            self._folders[provider_ref] = folder
+        return message
 
     def _check_keywords(self, conn: Any) -> None:
         if self.processed_folder:
@@ -199,7 +244,8 @@ class ImapMailbox:
             return None
 
     def _mark(self, message: MailMessage) -> None:
-        with self._session() as (conn, validity):
+        folder = self._folders.get(message.provider_ref or "", self.folder)
+        with self._session(folder) as (conn, validity):
             uid = self._uid_of(conn, validity, message)
             if uid is None:
                 log.warning("IMAP message %s is gone; nothing to mark", message.message_id)

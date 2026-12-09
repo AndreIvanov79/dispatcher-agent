@@ -31,7 +31,7 @@ providers:
   # it writes GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN to .env):
   # mail:
   #   - provider: gmail
-  #     options: {query: "in:inbox newer_than:7d", processed_label: Dispatch/Processed}
+  #     options: {processed_label: Dispatch/Processed}   # which mail: see `inbox` below
   # Any other mailbox over IMAP (password in .env as IMAP_PASSWORD):
   # mail:
   #   - provider: imap
@@ -69,6 +69,23 @@ policies:
       deny_if:
         - {arg: rate, op: gt, value: 10000}   # sanity cap against a runaway rate
     send_message: {mode: approve}
+
+# Which mail the worker reads (flags on `worker` and `mail check` override this:
+# --label NAME | --all-mail, --scan new|recent, --days N).
+inbox:
+  # Default: the whole inbox. Senders never label their mail, and this is the
+  # dispatchers' working mailbox. A label (Gmail) or folder (IMAP) narrows it, e.g.
+  # for a trial on a personal mailbox or behind a mail filter you set up yourself.
+  # label: Load Tenders
+  #
+  # new:    only mail that arrives after the worker first starts. Older mail is left
+  #         to people: no cards for tenders someone already answered.
+  # recent: the last `recent_days` as well, and every `check_minutes` a check of that
+  #         window: emails never processed, runs stopped by an error and approval
+  #         cards that never reached anyone are picked up again (and you are told).
+  scan: new
+  recent_days: 7
+  check_minutes: 60
 
 # Agent runtime. LangGraph always orchestrates the flow (state, checkpoints,
 # approval pauses); the runtime decides how each agent talks to its model.

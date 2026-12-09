@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -45,8 +46,25 @@ class OutgoingMail(BaseModel):
 
 
 class MailProvider(Provider, Protocol):
-    async def list_unprocessed(self, limit: int = 50) -> list[MailMessage]:
+    """`label` narrows reading to one Gmail label or IMAP folder (None: the inbox);
+    `since` to mail received at or after that moment (None: the adapter's default
+    window)."""
+
+    async def list_unprocessed(
+        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+    ) -> list[MailMessage]:
         """Messages not yet marked processed, oldest first. Listing marks nothing."""
+        ...
+
+    async def list_refs(
+        self, *, since: datetime, label: str | None = None, limit: int = 2000
+    ) -> list[str]:
+        """`provider_ref` of every message since then, processed or not: a cheap list
+        to check against what was recorded, without downloading the messages."""
+        ...
+
+    async def fetch(self, provider_ref: str, *, label: str | None = None) -> MailMessage | None:
+        """One message by its `provider_ref`; None when it is gone."""
         ...
 
     async def mark_processed(self, message: MailMessage) -> None:

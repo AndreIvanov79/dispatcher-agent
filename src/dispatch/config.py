@@ -183,6 +183,27 @@ class OcrSettings(BaseModel):
     )
 
 
+class InboxSettings(BaseModel):
+    """Which emails the worker reads. By default the whole inbox: senders never label
+    their mail, and the mailbox is the dispatchers' working one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(
+        default=None,
+        description="Only mail with this label (Gmail) or in this folder (IMAP); "
+        "default: the whole inbox",
+    )
+    # new:    only mail that arrives after the worker first started; older mail is left
+    #         to people (no cards for tenders someone already answered)
+    # recent: also the last `recent_days`, and every `check_minutes` a check of that
+    #         window: emails never processed, runs stopped by an error and approval cards
+    #         that never reached Telegram are picked up again
+    scan: Literal["new", "recent"] = "new"
+    recent_days: int = Field(default=7, ge=1, le=60)
+    check_minutes: float = Field(default=60, gt=0)
+
+
 DISPATCHERS_ENV = "DISPATCHERS"
 
 
@@ -214,6 +235,7 @@ class TenantConfig(BaseModel):
     langchain: LangChainSettings = Field(default_factory=LangChainSettings)
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
     ocr: OcrSettings = Field(default_factory=OcrSettings)
+    inbox: InboxSettings = Field(default_factory=InboxSettings)
     # New loads are assigned round-robin among the active dispatchers. Who they are
     # (names and Telegram ids) is the deployment's data: it comes from .env
     # (DISPATCHERS), never from the YAML; see from_yaml.

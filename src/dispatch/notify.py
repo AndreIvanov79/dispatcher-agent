@@ -47,8 +47,9 @@ EQUIPMENT_LABELS = {
 class Notifier(Protocol):
     async def new_load(self, load: Load, sheet: RenderedDocument | None, category: str) -> None: ...
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> None:
-        """Send the card once; calling again for the same approval does nothing."""
+    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
+        """Send the card once; calling again for the same approval does nothing.
+        Returns whether a card was sent now."""
         ...
 
     async def notice(self, text: str, load: Load | None = None) -> None: ...
@@ -65,10 +66,12 @@ class RecordingNotifier:
                                        "sheet": sheet.filename if sheet else None}))  # fmt: skip
         log.info("new %s %s (%s)", category, load.refs.shipment_id or load.id, load.lane())
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> None:
-        if not any(kind == "approval" and data["id"] == approval.id for kind, data in self.sent):
-            self.sent.append(("approval", {"id": approval.id, "action": approval.action,
-                                           "thread_id": thread_id}))  # fmt: skip
+    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
+        if any(kind == "approval" and data["id"] == approval.id for kind, data in self.sent):
+            return False
+        self.sent.append(("approval", {"id": approval.id, "action": approval.action,
+                                       "thread_id": thread_id}))  # fmt: skip
+        return True
 
     async def notice(self, text: str, load: Load | None = None) -> None:
         self.sent.append(("notice", text))
@@ -268,7 +271,7 @@ class TelegramNotifier:
             else:
                 await self.bot.send_message(chat, text)
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> None:
+    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
         card, _ = await asyncio.to_thread(
             self.db.card_for,
             self.config.tenant_id,
@@ -277,11 +280,11 @@ class TelegramNotifier:
             load_id=load.id if load else None,
         )
         if card.message_id or card.status != "pending":
-            return  # already sent
+            return False  # already sent
         chat = self._chat(load)
         if chat is None:
             log.warning("no Telegram chat for approval %s", approval.id)
-            return
+            return False
         buttons: list[Button] = [
             (label, f"ap:{card.token}:{decision}")
             for decision, label in DECISION_LABELS.items()
@@ -292,6 +295,7 @@ class TelegramNotifier:
             chat, approval_card(approval, load, boards), buttons=[buttons]
         )
         await asyncio.to_thread(self.db.set_card_message, card.token, chat, str(message_id))
+        return True
 
     async def notice(self, text: str, load: Load | None = None) -> None:
         chat = self._chat(load)

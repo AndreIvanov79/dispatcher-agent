@@ -9,6 +9,11 @@ failed step on the next pass; after `max_attempts` the email is set aside and pe
 are told. A button press decides an approval once, resumes the run, and the next
 approval, if any, arrives as a new card.
 
+Which mail is read comes from the tenant's `inbox` section: the whole inbox by
+default (or one label), and either only mail that arrives after the first start
+(`scan: new`) or the last `recent_days` with a periodic check that every email there
+was handled to the end (`scan: recent`).
+
 When the mailbox refuses access (an expired or revoked Gmail consent, a changed IMAP
 password) the worker keeps running: Telegram buttons still work, people are told
 once, and mail is retried every `auth_retry_seconds` until someone re-authorizes.
@@ -18,18 +23,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from dispatch.adapters.messaging.telegram import TelegramBot, escape
-from dispatch.config import TenantConfig
+from dispatch.config import InboxSettings, TenantConfig
 from dispatch.domain import Load
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices, mail_thread_id
 from dispatch.flows.tender_graph import TenderFlow, open_flow
 from dispatch.infra.document_store import LocalDocumentStore
-from dispatch.infra.system_db import MessageStatus, SystemDB
+from dispatch.infra.system_db import InboundRecord, MessageStatus, SystemDB
 from dispatch.intake import MailCategory
 from dispatch.notify import DECIDED, Notifier, RecordingNotifier, TelegramNotifier, decided_card
 from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
@@ -40,6 +48,22 @@ from dispatch.settings import Settings
 log = logging.getLogger(__name__)
 
 OFFSET_COUNTER = "telegram_update_offset"
+START_COUNTER = "mail_start_epoch"  # when the worker first read mail (scan: new)
+
+
+async def mail_since(
+    inbox: InboxSettings, db: SystemDB, tenant: str, *, record: bool = True
+) -> datetime:
+    """Read mail received from this moment on. `scan: new` fixes it at the first start
+    (recorded unless `record` is False, e.g. for `mail check`); `scan: recent` moves."""
+    if inbox.scan == "recent":
+        return datetime.now(UTC) - timedelta(days=inbox.recent_days)
+    start = await asyncio.to_thread(db.get_counter, tenant, START_COUNTER)
+    if not start:
+        start = int(time.time())
+        if record:
+            await asyncio.to_thread(db.set_counter, tenant, START_COUNTER, start)
+    return datetime.fromtimestamp(start, UTC)
 
 
 class Worker:
@@ -57,6 +81,7 @@ class Worker:
         max_attempts: int = 3,
         long_poll: int = 25,
         auth_retry_seconds: float = 300.0,
+        inbox: InboxSettings | None = None,
     ) -> None:
         self.config = config
         self.tenant = config.tenant_id
@@ -71,6 +96,8 @@ class Worker:
         self.long_poll = long_poll
         self.auth_retry_seconds = auth_retry_seconds
         self.mail_refused = False
+        self.inbox = inbox or config.inbox
+        self._next_check = 0.0  # monotonic time of the next check (scan: recent)
 
     # --- loops -----------------------------------------------------------------------
 
@@ -89,6 +116,9 @@ class Worker:
         """One pass of the mail loop; returns the seconds to wait before the next."""
         try:
             await self.poll_mail_once()
+            if self.inbox.scan == "recent" and time.monotonic() >= self._next_check:
+                self._next_check = time.monotonic() + self.inbox.check_minutes * 60
+                await self.check_recent()
         except AuthenticationError as exc:
             # restarting will not help: a person must re-authorize. Keep the buttons alive.
             log.error("mail access refused, retrying in %s s: %s", self.auth_retry_seconds, exc)
@@ -127,7 +157,10 @@ class Worker:
 
     async def poll_mail_once(self) -> int:
         """Process every new email; returns how many were processed."""
-        messages = await self.mailbox.list_unprocessed(limit=self.batch)
+        since = await mail_since(self.inbox, self.db, self.tenant)
+        messages = await self.mailbox.list_unprocessed(
+            limit=self.batch, since=since, label=self.inbox.label
+        )
         for msg in messages:
             await self.handle_email(msg)
         return len(messages)
@@ -169,6 +202,72 @@ class Worker:
         await self.mailbox.mark_processed(msg)
         await self.after_run(outcome)
         return outcome
+
+    async def check_recent(self) -> Counter[str]:
+        """Every email of the last `recent_days` handled to the end? Picks up emails
+        that were never recorded (e.g. marked in the mailbox but lost here), runs that
+        stopped on an error, and approval cards that never reached anyone. Lists ids
+        only; a message is downloaded when it needs work."""
+        since = datetime.now(UTC) - timedelta(days=self.inbox.recent_days)
+        label = self.inbox.label
+        refs = await self.mailbox.list_refs(since=since, label=label)
+        known = await asyncio.to_thread(self.db.messages_by_ref, self.tenant, refs)
+        found: Counter[str] = Counter()
+        for ref in refs:
+            try:
+                record = known.get(ref)
+                msg = None
+                if record is None:  # unknown by mailbox id: maybe known by Message-ID
+                    msg = await self.mailbox.fetch(ref, label=label)
+                    if msg is None:
+                        continue
+                    record = await asyncio.to_thread(
+                        self.db.get_message, self.tenant, msg.message_id
+                    )
+                    if record is None:
+                        if await self.handle_email(msg) is not None:
+                            found["missed"] += 1
+                        continue
+                await self._finish(record, ref, msg, found)
+            except AuthenticationError:
+                raise
+            except Exception:
+                log.exception("check of %s failed", ref)
+        if found:
+            parts = [
+                f"{found['missed']} missed email(s) processed" if found["missed"] else "",
+                f"{found['continued']} stopped run(s) continued" if found["continued"] else "",
+                f"{found['cards']} approval card(s) sent again" if found["cards"] else "",
+            ]
+            done = ", ".join(p for p in parts if p)
+            await self._tell(f"🔎 Mail of the last {self.inbox.recent_days} days checked: {done}.")
+        log.info("checked %s emails of the last %s days: %s", len(refs),
+                 self.inbox.recent_days, dict(found) or "all handled")  # fmt: skip
+        return found
+
+    async def _finish(
+        self, record: InboundRecord, ref: str, msg: MailMessage | None, found: Counter[str]
+    ) -> None:
+        """A recorded email: continue its run if it stopped on an error, and make sure
+        its pending approvals reached someone."""
+        if record.status != "done" or not record.thread_id:
+            return  # ignored; failed and set aside; or in progress (the next pass has it)
+        outcome = await self.flow.status(record.thread_id)
+        if outcome is None:
+            return
+        if outcome.status == "failed":
+            msg = msg or await self.mailbox.fetch(ref, label=self.inbox.label)
+            if msg is None:
+                return
+            outcome = await self.flow.process(record.thread_id, msg)  # from the failed step
+            found["continued"] += 1
+            await self.after_run(outcome)
+            return
+        if outcome.status == "paused":
+            load = await self._load(outcome.values.get("load_id"))
+            for approval in outcome.approvals:
+                if await self.notifier.approval(outcome.thread_id, approval, load):
+                    found["cards"] += 1
 
     async def after_run(self, outcome: RunOutcome, *, resumed: bool = False) -> None:
         load = await self._load(outcome.values.get("load_id"))

@@ -5,21 +5,24 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from dispatch.adapters.messaging.telegram import TelegramBot, keyboard, who_wrote
 from dispatch.adapters.mock.mail import MockMailbox
+from dispatch.config import InboxSettings
+from dispatch.flows.base import RunOutcome
 from dispatch.flows.inbound import InboundServices
 from dispatch.flows.tender_graph import open_flow
 from dispatch.infra.document_store import LocalDocumentStore
-from dispatch.infra.system_db import SystemDB
+from dispatch.infra.system_db import SystemDB, approval_cards
 from dispatch.notify import TelegramNotifier
 from dispatch.ports.base import AuthenticationError, PortError
 from dispatch.ports.mail import MailMessage
 from dispatch.ports.storage import LoadQuery
-from dispatch.worker import Worker
+from dispatch.worker import START_COUNTER, Worker
 from tests.conftest import fixture_text, make_config, make_email
 from tests.telegram_fake import TOKEN, FakeTelegram
 
@@ -44,6 +47,7 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     telegram = FakeTelegram()
     bot = TelegramBot(tenant_id="test", transport=telegram.transport(), retry_delays=(0,))
     db = SystemDB(str(tmp_path / "system.sqlite"))
+    db.set_counter("test", START_COUNTER, 1_700_000_000)  # first started in 2023
     notifier = TelegramNotifier(bot, config, db)
     services = InboundServices(
         notifier=notifier,
@@ -60,7 +64,7 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
         yield World(worker, telegram, mailbox, db)
 
 
-def approval_cards(telegram: FakeTelegram) -> list[dict[str, object]]:
+def cards_sent(telegram: FakeTelegram) -> list[dict[str, object]]:
     return [m for m in telegram.sent("sendMessage") if telegram.buttons(m)]
 
 
@@ -73,7 +77,7 @@ async def test_an_email_becomes_a_load_card_and_an_approval_card(world: World) -
     assert document["document"]["filename"] == "load_sheet_30100001.pdf"
     assert document["document"]["content"].startswith(b"%PDF")
     assert "New load tender" in document["caption"] and "Anna" in document["caption"]
-    (card,) = approval_cards(tg)
+    (card,) = cards_sent(tg)
     assert card["chat_id"] == "1001"  # Anna's load, Anna's private chat
     labels = [label for label, _ in tg.buttons(card)]
     assert labels == ["✅ Approve", "❌ Reject"]
@@ -96,7 +100,7 @@ async def test_the_same_email_is_never_processed_twice(world: World) -> None:
 async def test_buttons_drive_the_run_to_the_end(world: World) -> None:
     tg = world.telegram
     await world.worker.poll_mail_once()
-    (desk,) = approval_cards(tg)
+    (desk,) = cards_sent(tg)
     approve = dict((label, data) for label, data in tg.buttons(desk))["✅ Approve"]
 
     tg.press(BORIS, approve, desk)  # any dispatcher may answer
@@ -106,7 +110,7 @@ async def test_buttons_drive_the_run_to_the_end(world: World) -> None:
     assert edited["reply_markup"] == '{"inline_keyboard": []}'  # buttons removed
     assert tg.sent("answerCallbackQuery")[-1]["text"] == "✅ Approved"
 
-    desk_card, post_card = approval_cards(tg)  # the next approval: post to the load board
+    desk_card, post_card = cards_sent(tg)  # the next approval: post to the load board
     assert str(desk_card["text"]).startswith("🔔 <b>Accept tender 30100001?</b>")
     assert str(post_card["text"]).startswith("🔔 <b>Post load 30100001 to load boards")
     tg.press(ANNA, dict(tg.buttons(post_card))["✅ Approve"], post_card)
@@ -122,7 +126,7 @@ async def test_buttons_drive_the_run_to_the_end(world: World) -> None:
 async def test_strangers_cannot_press_buttons(world: World) -> None:
     tg = world.telegram
     await world.worker.poll_mail_once()
-    (desk,) = approval_cards(tg)
+    (desk,) = cards_sent(tg)
     tg.press(STRANGER, dict(tg.buttons(desk))["✅ Approve"], desk)
     await world.worker.poll_telegram_once()
     assert tg.sent("answerCallbackQuery")[-1]["text"] == "You are not on the dispatcher list"
@@ -132,7 +136,7 @@ async def test_strangers_cannot_press_buttons(world: World) -> None:
 async def test_a_reject_reaches_the_agent(world: World) -> None:
     tg = world.telegram
     await world.worker.poll_mail_once()
-    (desk,) = approval_cards(tg)
+    (desk,) = cards_sent(tg)
     tg.press(ANNA, dict(tg.buttons(desk))["❌ Reject"], desk)
     await world.worker.poll_telegram_once()
     assert "Rejected by Anna" in tg.sent("editMessageText")[-1]["text"]
@@ -172,7 +176,7 @@ async def test_refused_mail_access_keeps_the_worker_alive(
     worker, tg = world.worker, world.telegram
     worker.auth_retry_seconds = 300
 
-    async def refused(limit: int = 50) -> list[MailMessage]:
+    async def refused(limit: int = 50, **_: object) -> list[MailMessage]:
         raise AuthenticationError("Google refused the refresh token (invalid_grant)")
 
     with monkeypatch.context() as patch:
@@ -263,3 +267,74 @@ async def test_the_token_never_reaches_the_log(
         )
         await bot.get_me()
     assert TOKEN not in caplog.text and "/bot***/getMe" in caplog.text
+
+
+# --- which mail: new only, one label, or the recent days with a check -------------------
+
+
+def received(hours_ago: float, message_id: str = "<tender-1@example>") -> MailMessage:
+    email = make_email(fixture_text("tender_starred_anon.txt"), message_id)
+    return email.model_copy(update={"received_at": datetime.now(UTC) - timedelta(hours=hours_ago)})
+
+
+async def test_new_mode_reads_only_mail_after_the_first_start(world: World) -> None:
+    world.db.set_counter("test", START_COUNTER, 0)  # the worker never ran
+    assert await world.worker.poll_mail_once() == 0  # mail already there is left to people
+    assert world.db.get_counter("test", START_COUNTER)  # the first start is remembered
+    world.mailbox.inbox.append(received(-0.01, "<fresh@x>"))  # arrives after the start
+    assert await world.worker.poll_mail_once() == 1
+    assert world.mailbox.processed == {"<fresh@x>"}
+
+
+async def test_a_label_limits_what_is_read(world: World) -> None:
+    world.worker.inbox = InboxSettings(label="tenders")
+    assert await world.worker.poll_mail_once() == 0
+    world.mailbox.labels["<tender-1@example>"] = {"tenders"}
+    assert await world.worker.poll_mail_once() == 1
+
+
+async def test_recent_mode_catches_missed_mail_and_lost_cards(world: World) -> None:
+    tg = world.telegram
+    world.worker.inbox = InboxSettings(scan="recent", recent_days=7)
+    email = received(48)
+    world.mailbox.inbox = [email, received(24 * 9, "<too-old@x>")]
+    world.mailbox.processed.add(email.message_id)  # marked in the mailbox, unknown here
+    assert await world.worker.poll_mail_once() == 0
+
+    assert await world.worker.check_recent() == {"missed": 1}
+    assert len(cards_sent(tg)) == 1
+    assert "🔎 Mail of the last 7 days checked: 1 missed email(s) processed." in str(
+        tg.sent("sendMessage")[-1]["text"]
+    )
+    record = world.db.get_message("test", "<too-old@x>")
+    assert record is None  # outside the window
+
+    with world.db.engine.begin() as conn:  # the card never reached anyone
+        conn.execute(approval_cards.delete())
+    assert await world.worker.check_recent() == {"cards": 1}
+    assert len(cards_sent(tg)) == 2
+
+    sent = len(tg.calls)
+    assert await world.worker.check_recent() == {}  # everything handled: nothing said
+    assert len(tg.calls) == sent
+
+
+async def test_recent_check_continues_a_run_that_stopped(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.worker.inbox = InboxSettings(scan="recent")
+    world.mailbox.inbox = [received(1)]
+    await world.worker.poll_mail_once()
+    continued: list[str] = []
+
+    async def stopped(thread_id: str) -> RunOutcome:
+        return RunOutcome(thread_id=thread_id, status="failed", error="load board down")
+
+    async def process(thread_id: str, email: MailMessage) -> RunOutcome:
+        continued.append(thread_id)
+        return RunOutcome(thread_id=thread_id, status="finished")
+
+    monkeypatch.setattr(world.worker.flow, "status", stopped)
+    monkeypatch.setattr(world.worker.flow, "process", process)
+    assert await world.worker.check_recent() == {"continued": 1}
+    assert len(continued) == 1

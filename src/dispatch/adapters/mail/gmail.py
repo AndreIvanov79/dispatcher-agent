@@ -4,15 +4,20 @@
       mail:
         - provider: gmail
           options:
-            query: "in:inbox newer_than:7d"            # which mail to look at
             processed_label: Dispatch/Processed
+            # query: "in:inbox -category:promotions"   # optional: Gmail search syntax
+
+Which mail is read is set in the tenant's `inbox` section: the whole inbox by default,
+or only mail with one label (`inbox.label`); the worker adds the time window
+(`after:`). An explicit `query` replaces `in:inbox` as the base of the search.
 
 The OAuth client and the mailbox owner's refresh token come from .env
 (GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN; `dispatch-spike mail auth`
 writes them); the *_env options rename the variables, e.g. for two mailboxes.
 
-Processed mail gets a label; the read/unread state stays with the people who use
-the mailbox. Polling (`list_unprocessed`) costs one list call plus one call per new
+Processed mail gets a label, shown in the label list but not on each message (every
+email in a working inbox gets it); the read/unread state stays with the people who
+use the mailbox. Polling (`list_unprocessed`) costs one list call plus one call per new
 message. Push through Pub/Sub needs a public endpoint and comes later.
 """
 
@@ -82,7 +87,7 @@ class GmailMailbox:
         client_secret_env: str = CLIENT_SECRET_ENV,
         refresh_token_env: str = REFRESH_TOKEN_ENV,
         env_file: str | None = None,  # tests; default: the .env the CLI loads
-        query: str = "in:inbox newer_than:7d",
+        query: str | None = None,
         processed_label: str = "Dispatch/Processed",
         user: str = "me",
         concurrency: int = 5,
@@ -110,20 +115,50 @@ class GmailMailbox:
 
     # --- port ------------------------------------------------------------------------
 
-    async def list_unprocessed(self, limit: int = 50) -> list[MailMessage]:
-        label = await self.label_id(create=False)  # listing changes nothing in the mailbox
-        q = f"{self.query} -label:{label_query(self.processed_label)}".strip()
+    def search(self, *, since: datetime | None, label: str | None) -> str:
+        """The Gmail search for the mail to read: inbox (or label), time window."""
+        parts = [self.query or ("" if label else "in:inbox")]
+        if label:
+            parts.append(f"label:{label_query(label)}")
+        parts.append(f"after:{int(since.timestamp())}" if since else "newer_than:7d")
+        return " ".join(p for p in parts if p)
+
+    async def list_unprocessed(
+        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+    ) -> list[MailMessage]:
+        processed = await self.label_id(create=False)  # listing changes nothing in the mailbox
+        q = f"{self.search(since=since, label=label)} -label:{label_query(self.processed_label)}"
         listed = await self._json("GET", "/messages", params={"q": q, "maxResults": limit})
         ids = [m["id"] for m in listed.get("messages", [])]
         gate = asyncio.Semaphore(self.concurrency)
 
         async def fetch(gmail_id: str) -> MailMessage | None:
             async with gate:
-                return await self._fetch(gmail_id, label)
+                return await self._fetch(gmail_id, processed)
 
         fetched = await asyncio.gather(*(fetch(i) for i in ids))
         messages = [m for m in fetched if m is not None]
         return sorted(messages, key=lambda m: m.received_at)
+
+    async def list_refs(
+        self, *, since: datetime, label: str | None = None, limit: int = 2000
+    ) -> list[str]:
+        q = self.search(since=since, label=label)
+        ids: list[str] = []
+        page: str | None = None
+        while len(ids) < limit:
+            params: dict[str, Any] = {"q": q, "maxResults": min(500, limit - len(ids))}
+            if page:
+                params["pageToken"] = page
+            listed = await self._json("GET", "/messages", params=params)
+            ids += [m["id"] for m in listed.get("messages", [])]
+            page = listed.get("nextPageToken")
+            if not page:
+                break
+        return ids
+
+    async def fetch(self, provider_ref: str, *, label: str | None = None) -> MailMessage | None:
+        return await self._fetch(provider_ref, None)
 
     async def mark_processed(self, message: MailMessage) -> None:
         if not message.provider_ref:
@@ -164,7 +199,7 @@ class GmailMailbox:
                     json={
                         "name": self.processed_label,
                         "labelListVisibility": "labelShow",
-                        "messageListVisibility": "show",
+                        "messageListVisibility": "hide",  # no chip on every email
                     },
                 )
                 log.info("created Gmail label %s", self.processed_label)

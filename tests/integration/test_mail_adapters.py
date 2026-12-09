@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import smtplib
+from datetime import UTC, datetime, timedelta
 from email import message_from_bytes
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from dispatch.ports.base import (
 )
 from dispatch.ports.mail import OutgoingMail
 from dispatch.registry import create_adapter
-from tests.mail_fakes import FakeGmail, FakeImapServer, make_raw
+from tests.mail_fakes import FakeGmail, FakeImapServer, internaldate, make_raw
 
 # --- Gmail ---------------------------------------------------------------------------
 
@@ -310,3 +311,60 @@ async def test_imap_sends_through_smtp(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sent[2]["Message-ID"] == message_id
     with pytest.raises(CapabilityNotSupportedError):
         await imap(FakeImapServer()).send(OutgoingMail(to=["b@x"], subject="s", body_text="b"))
+
+
+# --- which mail: the whole inbox or one label, from a moment on --------------------------
+
+SINCE = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+async def test_gmail_reads_the_whole_inbox_or_one_label(fake: FakeGmail, env_file: Path) -> None:
+    box = gmail(fake, env_file)
+    await box.list_unprocessed(since=SINCE)
+    await box.list_unprocessed(since=SINCE, label="Load Tenders")
+    after = f"after:{int(SINCE.timestamp())}"
+    assert fake.queries == [
+        f"in:inbox {after} -label:dispatch-processed",  # senders never label their mail
+        f"label:load-tenders {after} -label:dispatch-processed",
+    ]
+    custom = gmail(fake, env_file, query="in:inbox -category:promotions")
+    assert custom.search(since=SINCE, label=None) == f"in:inbox -category:promotions {after}"
+
+
+async def test_gmail_lists_every_id_page_by_page_and_fetches_one(
+    fake: FakeGmail, env_file: Path
+) -> None:
+    box = gmail(fake, env_file)
+    await box.mark_processed((await box.list_unprocessed())[0])
+    fake.page_size = 1
+    assert sorted(await box.list_refs(since=SINCE)) == ["g-new", "g-old"]  # processed too
+    assert "-label" not in fake.queries[-1]
+    fetched = await box.fetch("g-old")
+    assert fetched is not None and fetched.message_id == "<old@x>"
+    assert await box.fetch("g-gone") is None
+
+
+@pytest.mark.usefixtures("imap_env")
+async def test_imap_reads_from_a_moment_on(server: FakeImapServer) -> None:
+    server.folders["INBOX"][1].internaldate = internaldate(3 * 86400)  # three days ago
+    box = imap(server)
+    since = datetime.now(UTC) - timedelta(days=1)
+    assert [m.message_id for m in await box.list_unprocessed(since=since)] == ["<b@x>"]
+    assert ("FETCH", "1,2", "(INTERNALDATE)") in server.commands  # dates first, no bodies
+    assert sorted(await box.list_refs(since=since - timedelta(days=7))) == ["7:1", "7:2"]
+    fetched = await box.fetch("7:1")
+    assert fetched is not None and fetched.message_id == "<a@x>"
+    assert await box.fetch("6:1") is None  # from before the folder was rebuilt
+
+
+@pytest.mark.usefixtures("imap_env")
+async def test_imap_label_is_a_folder_and_marks_there(server: FakeImapServer) -> None:
+    server.folders["Tenders"] = {}
+    server.add(make_raw("labelled", message_id="<t@x>"), folder="Tenders")
+    box = imap(server)
+    since = datetime.now(UTC) - timedelta(days=1)
+    (message,) = await box.list_unprocessed(since=since, label="Tenders")
+    assert message.message_id == "<t@x>"
+    await box.mark_processed(message)
+    assert server.folders["Tenders"][3].flags == {"$DispatchProcessed"}
+    assert await box.list_unprocessed(since=since, label="Tenders") == []
