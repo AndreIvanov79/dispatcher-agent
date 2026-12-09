@@ -1,0 +1,19 @@
+From: Carrier Ops <carrierops@bluepeak-brokerage.example>
+To: dispatch@acme-freight.example
+Subject: Rate Confirmation - Load BP-90311
+
+Acme Freight,
+
+Thank you for booking with Blue Peak Brokerage. Please sign and return the attached
+rate confirmation before dispatching your driver.
+
+Load #: BP-90311
+Pickup: 12/15/2025 09:00, Harbor Paper Mill, Savannah, GA 31408
+Delivery: 12/16/2025 14:00, Midland Print Co, Charlotte, NC 28208
+Equipment: 53' Dry Van
+Weight: 41,500 lbs
+Agreed rate: $1,425.00 all-in
+
+Driver must call the tracking line at pickup. Detention after 2 hours free.
+
+Blue Peak Brokerage, MC 000002

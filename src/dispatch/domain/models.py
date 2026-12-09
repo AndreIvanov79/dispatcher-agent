@@ -136,6 +136,18 @@ class SourceRef(_Model):
     received_at: AwareDatetime | None = None
 
 
+class DocumentRef(_Model):
+    """A file kept for a load: the load sheet, the tender as received, a rate con, a POD."""
+
+    kind: str  # load_sheet | tender | rate_confirmation | bol | pod | invoice | attachment
+    filename: str
+    mime_type: str
+    location: str  # where the document store keeps it (a relative path for the local store)
+    sha256: str
+    size: int
+    created_at: AwareDatetime = Field(default_factory=utcnow)
+
+
 class Load(_Model):
     id: str = Field(default_factory=lambda: new_id("ld"))
     tenant_id: str
@@ -154,6 +166,7 @@ class Load(_Model):
     assigned_dispatcher: str | None = None
     source: SourceRef | None = None
     postings: list[LoadPosting] = Field(default_factory=list)
+    documents: list[DocumentRef] = Field(default_factory=list)
     low_confidence_fields: list[str] = Field(default_factory=list)
     notes: str | None = None
     version: int = 0

@@ -1,4 +1,5 @@
 # Tenant configuration. Copy to config/tenant.yaml and adjust.
+# Settings only: tokens, passwords, people and their ids go to .env (see .env.example).
 # Every provider can be swapped here without touching agents or graphs.
 tenant_id: demo
 company:
@@ -7,15 +8,34 @@ company:
   email: dispatch@acme-freight.example
   mc_number: "000000"
 
-# Primary business database: memory | sqlite | (phase 1+) postgres | gsheets | excel | airtable | ...
+# Primary business database: memory | sqlite | postgres | gsheets | (later) excel | airtable | ...
 storage:
   provider: sqlite
   options:
     path: data/demo.sqlite
+# storage:
+#   provider: postgres
+#   options: {url_env: DISPATCH_STORAGE_URL}
+# storage:                     # Google Sheets (uv sync --extra sheets)
+#   provider: gsheets
+#   options:
+#     spreadsheet_id_env: DISPATCH_SHEET_ID
+#     worksheet: Loads         # default: the first tab
+#     layout: tender_full      # or dispatcher_board, or your own:
+#     # columns: [{header: "Ref #", value: shipment_id}, {header: Lane, value: origin_with_time}]
 
 # Integrations. A list means fan-out (e.g. post to several load boards).
 providers:
   mail: [{provider: mock}]
+  # Gmail (uv sync --extra gmail; once: dispatch-spike mail auth --client-secret ...,
+  # it writes GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN to .env):
+  # mail:
+  #   - provider: gmail
+  #     options: {query: "in:inbox newer_than:7d", processed_label: Dispatch/Processed}
+  # Any other mailbox over IMAP (password in .env as IMAP_PASSWORD):
+  # mail:
+  #   - provider: imap
+  #     options: {host: imap.example.com, smtp_host: smtp.example.com}
   loadboard: [{provider: mock, options: {board_name: mockboard}}]
   rates: [{provider: mock}]
   mileage: [{provider: mock}]
@@ -26,7 +46,15 @@ providers:
   factoring: [{provider: mock}]
   edi: [{provider: mock}]
   messaging: [{provider: mock}]
-  documents: [{provider: mock}]
+  # Telegram (.env: TELEGRAM_BOT_TOKEN, optional TELEGRAM_GROUP_CHAT_ID for the dispatch
+  # group; check: dispatch-spike telegram me):
+  # messaging: [{provider: telegram}]
+  documents: [{provider: pdf}]   # load sheet PDF; files kept in DISPATCH_DOCUMENTS_DIR
+
+# Dispatchers (names and Telegram ids) live in .env, like every credential:
+#   DISPATCHERS=Anna:111111111,Boris:222222222
+# New loads go round-robin to them. Ids: write /start to the bot, then
+# `dispatch-spike telegram ids` prints the line for .env.
 
 # Who may do what. Modes: auto | approve | deny.
 # Rules compare tool arguments: ops eq ne lt lte gt gte in not_in exists missing.
@@ -82,7 +110,8 @@ langchain:
     default:
       model: alibaba:qwen-plus
       options: {temperature: 0}
-    # One agent on another provider:
+    # One agent on another provider, e.g. a cheaper model for sorting mail:
+    # intake: {model: alibaba:qwen-flash}
     # extraction: {model: deepseek:deepseek-chat}
     #
     # structured_output (extraction): provider = JSON schema, tool = a forced tool call,
@@ -96,6 +125,7 @@ anthropic:
   agents:
     # Claude Opus 5.5 by default; effort is always explicit; adaptive thinking.
     default: {model: claude-opus-5-5, effort: medium, refusal_fallback: true}
+    intake: {effort: low}         # sorting mail: a light call
     extraction: {effort: medium}
     shipper_desk: {effort: high}
     loadboard: {effort: medium}

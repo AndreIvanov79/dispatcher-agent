@@ -21,6 +21,7 @@ from dispatch.testing.scenarios import (
     Scenario,
     Turn,
     template_extraction,
+    template_triage,
 )
 
 Script = Callable[[list[BaseMessage]], AIMessage]
@@ -126,4 +127,6 @@ def scripted_model(script: Script) -> ScriptedChatModel:
 def offline_model_factory(agent: str) -> BaseChatModel:
     if agent == "extraction":
         return scripted_model(extraction_script())
+    if agent == "intake":
+        return scripted_model(extraction_script(template_triage))
     return scripted_model(scenario_script(SCENARIOS[agent]))

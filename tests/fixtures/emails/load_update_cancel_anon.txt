@@ -1,0 +1,10 @@
+From: Tender Desk <tenders@example-brewing.example>
+To: dispatch@acme-freight.example
+Subject: CANCELLED - Shipment 4471902
+
+Please be advised that shipment 4471902 (TAUNTON, MA to ALBANY, NY) scheduled for
+pickup on 12/12 has been cancelled by the customer. Do not dispatch a truck.
+
+No action is required from you. We apologize for the inconvenience.
+
+Transportation Team

@@ -17,8 +17,9 @@
 Tools, политики, адаптеры, промпты и граф общие. Рантайм выбирается на всю компанию или для
 отдельного агента.
 
-Полный план лежит в [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Сейчас готова **фаза 0**:
-фундамент и проверочный граф тендера на обоих рантаймах.
+Полный план лежит в [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Готовы **фаза 0** (фундамент,
+граф тендера на обоих рантаймах) и **фаза 1** (входящий пайплайн: почта → груз в выбранной БД →
+PDF → карточка в Telegram → одобрения кнопками). Фазе 1 осталась проверка на ваших ключах.
 
 ## Быстрый старт
 
@@ -64,7 +65,8 @@ uv run dispatch-spike show --thread <id>     # состояние треда и 
 
 ### Своя модель (рантайм `langchain`)
 
-Модель указывается в `config/tenant.yaml` (скопируйте из `config/tenant.example.yaml`), ключ — в
+Модель указывается в `config/tenant.yaml` (скопируйте из `config/tenant.example.yaml`; файл
+локальный, в git не попадает), ключ — в
 `.env` (скопируйте из `.env.example`). Для популярных провайдеров есть пресеты: адрес API и имя
 переменной с ключом уже известны, нужны только модель и ключ.
 
@@ -144,6 +146,72 @@ agent_runtime_overrides:
 > Команда `ant` на этой машине принадлежит Apache Ant, а не Anthropic CLI. Ключ задаётся через
 > `.env` или переменную окружения.
 
+## Сервис: почта → груз → Telegram
+
+```
+письмо → intake (тип письма) → extraction (текст + PDF-вложения) → груз в БД
+       → диспетчер по кругу → load sheet PDF → карточка в Telegram
+       → тендер: цена → «принять?» кнопками → «запостить?» кнопками
+```
+
+Что настроить: настройки в `config/tenant.yaml`, а все токены, пароли, люди и их id только в
+`.env` (примеры с комментариями: `config/tenant.example.yaml`, `.env.example`). Конфиг без `.env`
+можно отдать кому угодно: в нём нет ничего личного, а id диспетчеров в YAML система отвергает.
+
+
+1. **Хранилище грузов** (`storage`): `sqlite`, `postgres` или `gsheets`. Меняется только
+   конфигом. Google Sheets: `uv sync --extra sheets`, ключ сервисного аккаунта в
+   `GOOGLE_APPLICATION_CREDENTIALS`, таблицу расшарить на email аккаунта, `DISPATCH_SHEET_ID`.
+   Колонки: пресеты `tender_full` / `dispatcher_board` из старого проекта или свои. Свои колонки
+   людей и строки, введённые руками, система не трогает.
+2. **Почта** (`providers.mail`):
+   - Gmail: `uv sync --extra gmail`, OAuth-клиент «Desktop app» в Google Cloud Console, затем
+     `uv run dispatch-spike mail auth --client-secret путь/к/client_secret.json`: после входа в
+     браузере он пишет в `.env` `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` и `GMAIL_REFRESH_TOKEN`
+     (JSON клиента храните вне проекта; токен доступа живёт только в памяти). Обработанные
+     письма получают метку `Dispatch/Processed`, прочитанность не меняется. `query` в конфиге
+     ограничивает, какие письма воркер читает (по умолчанию `in:inbox newer_than:1d`).
+     Срок жизни согласия: для Google Workspace выбирайте тип «Internal», тогда токен бессрочный;
+     у «External» в статусе «Testing» Google отзывает refresh-токен через 7 дней, и `mail auth`
+     придётся повторять (или опубликовать приложение: вход останется с предупреждением
+     «приложение не проверено»). Когда токен отозван, воркер не падает: один раз пишет в
+     Telegram, кнопки продолжают работать, почта проверяется раз в 5 минут до повторного
+     `mail auth` (перезапуск не нужен).
+   - IMAP (любая почта): хост в конфиге, `IMAP_USERNAME` и пароль приложения `IMAP_PASSWORD` в
+     `.env`. Обработанные получают флаг `$DispatchProcessed` (или переносятся в папку).
+   - Проверка без побочных эффектов (ничего не помечает и не создаёт):
+     `uv run dispatch-spike mail check`.
+3. **Telegram** (`providers.messaging: telegram`): бот от @BotFather, токен в `.env`
+   (`TELEGRAM_BOT_TOKEN`). Проверка: `uv run dispatch-spike telegram me`. Каждый диспетчер пишет
+   боту `/start`; `uv run dispatch-spike telegram ids` печатает готовые строки для `.env`
+   (`DISPATCHERS`, и `TELEGRAM_GROUP_CHAT_ID`, если в группе написали `/id`), ничего не
+   подтверждая. Опционально группа: туда тоже идут карточки новых грузов, а без группы
+   системные сообщения получает первый диспетчер.
+4. **Диспетчеры** (`.env`: `DISPATCHERS=Anna:111111111,Boris:222222222`): новые грузы
+   распределяются по кругу. Нажимать кнопки может любой диспетчер из списка, решение фиксируется
+   один раз.
+
+Запуск:
+
+```bash
+uv run dispatch-spike worker            # почта каждые 30 с + long polling Telegram
+uv run dispatch-spike worker --once     # один проход по почте (cron, отладка)
+uv run dispatch-spike worker --offline  # без вызовов моделей (скриптовые модели)
+```
+
+Надёжность: письмо захватывается в технической БД по `Message-ID` (между воркерами и
+рестартами), у каждого письма свой поток графа. Упавший прогон продолжается с упавшего шага; после
+трёх неудач письмо откладывается, в Telegram приходит сообщение. Если процесс воркера убит посреди
+письма, захват истекает через 10 минут и письмо подхватывается снова. Повторная доставка письма не
+создаёт ни второго груза, ни второй карточки.
+
+Точность на golden set (платно: один вызов модели на кейс):
+
+```bash
+uv run dispatch-spike eval extraction   # точность по полям, цель 95%
+uv run dispatch-spike eval intake       # точность классификации
+```
+
 ### Postgres для технического состояния
 
 По умолчанию чекпойнты пишутся в `data/checkpoints.sqlite`. Для Postgres:
@@ -164,19 +232,29 @@ src/dispatch/
   domain/        модели (Load, Stop, Rates, Carrier...), статусная машина, часовые пояса
   ports/         Protocol-интерфейсы: storage, mail, loadboard, rates, mileage, vetting,
                  tracking, eld, accounting, factoring, edi, messaging, documents
-  adapters/      mock/ для каждого порта; storage/sqlite. Регистрация: @register(port, provider)
+  adapters/      mock/ для каждого порта; storage/ (sqlite, postgres, gsheets), mail/ (gmail,
+                 imap + общий MIME-парсер), messaging/telegram, documents/pdf.
+                 Регистрация: @register(port, provider)
   registry.py    конфиг тенанта → инстансы адаптеров; capabilities → какие tools доступны
   tools/         нейтральные tools поверх портов (typed async + pydantic-схема аргументов)
   policies/      движок правил auto | approve | deny со структурными условиями
   prompts/       системные промпты агентов (*.md), общие для обоих рантаймов
-  extraction/    схема ExtractedLoad, маппинг в Load, шаблонные парсеры (templates/)
+  intake/        категории писем (Triage), правила до модели
+  extraction/    схема ExtractedLoad, маппинг в Load, шаблонные парсеры (templates/),
+                 текст вложений (PDF), оценка точности по полям (scoring.py)
   flows/
     tender.py        детерминированные шаги тендера и описания агентов (нейтрально)
-    tender_graph.py  граф LangGraph: узлы шагов, узлы агентов на выбранном рантайме, пауза
+    inbound.py       шаги вокруг извлечения: назначение, документы, карточки (нейтрально)
+    structured.py    однократный структурированный вызов (intake, extraction) на любом рантайме
+    tender_graph.py  граф inbound: intake → extract → assign → documents → notify → тендер
+  notify.py      карточки грузов и одобрений (Telegram)
+  worker.py      сервис: опрос почты, прогон графа, кнопки → resume
+  evals.py       `dispatch-spike eval`: golden set на моделях тенанта
   runtime_langchain/ create_agent, init_chat_model, middleware политик (HITL, DENY, идемпотентность)
   runtime_anthropic/ цикл агента на Anthropic SDK: стриминг, adaptive thinking, effort, fallback,
                      валидация tool input, append-only история; узел одобрения с interrupt()
-  infra/         чекпойнтер (memory/SQLite/Postgres), аудит, идемпотентность
+  infra/         чекпойнтер, техническая БД (письма, идемпотентность, счётчики, карточки
+                 одобрений), SQLAlchemy, OAuth Google, хранилище документов, аудит
   testing/       сценарии, скриптовая чат-модель, скриптовый Messages API (httpx MockTransport)
 config/tenant.example.yaml   хранилище, провайдеры, политики, рантаймы и модели агентов
 ```
@@ -207,10 +285,10 @@ config/tenant.example.yaml   хранилище, провайдеры, поли�
 | Набор | Что проверяет |
 |---|---|
 | `tests/unit` | статусы, модели, извлечение по шаблону, политики, реестр и tools |
-| `tests/contract` | общий контракт `LoadRepository` для memory и sqlite (новые адаптеры подключаются сюда) |
-| `tests/integration` | тендер целиком на каждом рантайме и в смешанном режиме, включая рестарт с SQLite и Postgres; middleware политик; цикл агента `anthropic` и его wire-формат (без сети) |
-| `tests/live` | реальное извлечение на Claude и на локальной модели (`-m live`) |
-| `tests/evals` | формат golden set для Intake/Extraction |
+| `tests/contract` | общий контракт `LoadRepository` для memory, sqlite, postgres и gsheets (новые адаптеры подключаются сюда) |
+| `tests/integration` | граф inbound и тендер на каждом рантайме и в смешанном режиме, рестарт с SQLite и Postgres; воркер целиком (почта → карточки → кнопки) на фейковом Telegram; Gmail и IMAP на фейковых серверах; Sheets на таблице в памяти; PDF; middleware политик; wire-формат Anthropic (всё без сети) |
+| `tests/live` | реальные модели: извлечение и точность на golden set, intake; реальная Google-таблица (`-m live`) |
+| `tests/evals` | golden set извлечения и метки intake |
 
 ## Безопасность
 

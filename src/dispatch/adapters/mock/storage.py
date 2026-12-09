@@ -19,8 +19,9 @@ class InMemoryLoadRepository(CallRecorder):
         {Capability.LOADS_READ, Capability.LOADS_WRITE}
     )
 
-    def __init__(self, **options: Any) -> None:
+    def __init__(self, *, tenant_id: str | None = None, **options: Any) -> None:
         super().__init__(**options)
+        self.tenant_id = tenant_id
         self._loads: dict[str, Load] = {}
         self._carriers: dict[str, Carrier] = {}
 
@@ -33,6 +34,8 @@ class InMemoryLoadRepository(CallRecorder):
 
     async def upsert(self, load: Load, *, expected_version: int | None = None) -> Load:
         self._record("upsert", load_id=load.id, expected_version=expected_version)
+        if self.tenant_id is not None and load.tenant_id != self.tenant_id:
+            raise ValueError(f"load belongs to tenant {load.tenant_id!r}, not {self.tenant_id!r}")
         current = self._loads.get(load.id)
         current_version = current.version if current else 0
         if expected_version is not None and expected_version != current_version:

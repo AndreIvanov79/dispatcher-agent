@@ -1,0 +1,264 @@
+"""The worker end to end, offline: mailbox → load → Telegram cards → buttons → done."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from dispatch.adapters.messaging.telegram import TelegramBot, keyboard, who_wrote
+from dispatch.adapters.mock.mail import MockMailbox
+from dispatch.flows.inbound import InboundServices
+from dispatch.flows.tender_graph import open_flow
+from dispatch.infra.document_store import LocalDocumentStore
+from dispatch.infra.system_db import SystemDB
+from dispatch.notify import TelegramNotifier
+from dispatch.ports.base import AuthenticationError, PortError
+from dispatch.ports.mail import MailMessage
+from dispatch.ports.storage import LoadQuery
+from dispatch.worker import Worker
+from tests.conftest import fixture_text, make_config, make_email
+from tests.telegram_fake import TOKEN, FakeTelegram
+
+ANNA, BORIS, STRANGER = 1001, 1002, 9999
+
+
+@dataclass
+class World:
+    worker: Worker
+    telegram: FakeTelegram
+    mailbox: MockMailbox
+    db: SystemDB
+
+
+@pytest.fixture
+async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[World]:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", "-100")
+    config = make_config(
+        dispatchers=[{"name": "Anna", "telegram_id": ANNA}, {"name": "Boris", "telegram_id": BORIS}]
+    )
+    telegram = FakeTelegram()
+    bot = TelegramBot(tenant_id="test", transport=telegram.transport(), retry_delays=(0,))
+    db = SystemDB(str(tmp_path / "system.sqlite"))
+    notifier = TelegramNotifier(bot, config, db)
+    services = InboundServices(
+        notifier=notifier,
+        document_store=LocalDocumentStore(tmp_path / "docs"),
+        rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
+    )
+    mailbox = MockMailbox(messages=[make_email(fixture_text("tender_starred_anon.txt"))])
+    async with open_flow(
+        config, state_url="memory", offline=True,
+        idempotency=db.idempotency_store(), services=services,
+    ) as flow:  # fmt: skip
+        worker = Worker(config=config, flow=flow, mailbox=mailbox, db=db, notifier=notifier,
+                        bot=bot, long_poll=0)  # fmt: skip
+        yield World(worker, telegram, mailbox, db)
+
+
+def approval_cards(telegram: FakeTelegram) -> list[dict[str, object]]:
+    return [m for m in telegram.sent("sendMessage") if telegram.buttons(m)]
+
+
+async def test_an_email_becomes_a_load_card_and_an_approval_card(world: World) -> None:
+    assert await world.worker.poll_mail_once() == 1
+    tg = world.telegram
+    documents = tg.sent("sendDocument")
+    assert [d["chat_id"] for d in documents] == ["1001", "-100"]  # Anna, then the group
+    document = documents[0]
+    assert document["document"]["filename"] == "load_sheet_30100001.pdf"
+    assert document["document"]["content"].startswith(b"%PDF")
+    assert "New load tender" in document["caption"] and "Anna" in document["caption"]
+    (card,) = approval_cards(tg)
+    assert card["chat_id"] == "1001"  # Anna's load, Anna's private chat
+    labels = [label for label, _ in tg.buttons(card)]
+    assert labels == ["✅ Approve", "❌ Reject"]
+    record = world.db.get_message("test", "<tender-1@example>")
+    assert record is not None and (record.status, record.category) == ("done", "load_tender")
+    assert world.mailbox.processed == {"<tender-1@example>"}
+
+
+async def test_the_same_email_is_never_processed_twice(world: World) -> None:
+    await world.worker.poll_mail_once()
+    calls = len(world.telegram.calls)
+    world.mailbox.processed.clear()  # the mailbox lost the mark: it shows the email again
+    assert await world.worker.poll_mail_once() == 1
+    assert len(world.telegram.calls) == calls  # no second card
+    assert world.mailbox.processed == {"<tender-1@example>"}
+    loads = await world.worker.flow.providers.storage.find(LoadQuery())
+    assert len(loads) == 1
+
+
+async def test_buttons_drive_the_run_to_the_end(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = approval_cards(tg)
+    approve = dict((label, data) for label, data in tg.buttons(desk))["✅ Approve"]
+
+    tg.press(BORIS, approve, desk)  # any dispatcher may answer
+    await world.worker.poll_telegram_once()
+    edited = tg.sent("editMessageText")[-1]
+    assert "Approved by Boris" in edited["text"]
+    assert edited["reply_markup"] == '{"inline_keyboard": []}'  # buttons removed
+    assert tg.sent("answerCallbackQuery")[-1]["text"] == "✅ Approved"
+
+    desk_card, post_card = approval_cards(tg)  # the next approval: post to the load board
+    assert post_card["text"] != desk_card["text"] and "post_load" in str(post_card["text"])
+    tg.press(ANNA, dict(tg.buttons(post_card))["✅ Approve"], post_card)
+    await world.worker.poll_telegram_once()
+    summary = tg.sent("sendMessage")[-1]
+    assert "Shipment 30100001" in summary["text"] and "accepted" in summary["text"]
+
+    tg.press(ANNA, approve, desk)  # a late second press
+    await world.worker.poll_telegram_once()
+    assert tg.sent("answerCallbackQuery")[-1]["text"] == "Already decided"
+
+
+async def test_strangers_cannot_press_buttons(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = approval_cards(tg)
+    tg.press(STRANGER, dict(tg.buttons(desk))["✅ Approve"], desk)
+    await world.worker.poll_telegram_once()
+    assert tg.sent("answerCallbackQuery")[-1]["text"] == "You are not on the dispatcher list"
+    assert tg.sent("editMessageText") == []
+
+
+async def test_a_reject_reaches_the_agent(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = approval_cards(tg)
+    tg.press(ANNA, dict(tg.buttons(desk))["❌ Reject"], desk)
+    await world.worker.poll_telegram_once()
+    assert "Rejected by Anna" in tg.sent("editMessageText")[-1]["text"]
+
+
+async def test_start_tells_people_their_id(world: World) -> None:
+    tg = world.telegram
+    tg.say(ANNA, "/start")
+    tg.say(STRANGER, "/id")
+    assert await world.worker.poll_telegram_once() == 2
+    anna, stranger = tg.sent("sendMessage")
+    assert "1001" in anna["text"] and "You are Anna" in anna["text"]
+    assert "9999" in stranger["text"] and "Ask your admin" in stranger["text"]
+    assert await world.worker.poll_telegram_once() == 0  # the offset was saved
+
+
+async def test_an_email_that_keeps_failing_is_set_aside(world: World) -> None:
+    # offline extraction only reads known templates: a free-form offer fails each time
+    offer: MailMessage = make_email(
+        fixture_text("broker_offer_freeform_anon.txt"), message_id="<offer@x>"
+    )
+    world.mailbox.inbox = [offer]
+    for attempt in (1, 2):
+        await world.worker.poll_mail_once()
+        record = world.db.get_message("test", "<offer@x>")
+        assert record is not None and (record.status, record.attempts) == ("failed", attempt)
+        assert world.mailbox.processed == set()
+    await world.worker.poll_mail_once()
+    assert world.mailbox.processed == {"<offer@x>"}
+    notice = world.telegram.sent("sendMessage")[-1]
+    assert notice["chat_id"] == "-100" and "after 3 attempts" in notice["text"]
+
+
+async def test_refused_mail_access_keeps_the_worker_alive(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker, tg = world.worker, world.telegram
+    worker.auth_retry_seconds = 300
+
+    async def refused(limit: int = 50) -> list[MailMessage]:
+        raise AuthenticationError("Google refused the refresh token (invalid_grant)")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.mailbox, "list_unprocessed", refused)
+        assert await worker.mail_pass() == 300  # back off instead of crashing
+        assert await worker.mail_pass() == 300
+    (notice,) = tg.sent("sendMessage")  # told once, not every pass
+    assert notice["chat_id"] == "-100" and "invalid_grant" in notice["text"]
+
+    tg.say(ANNA, "/id")  # the buttons and commands still work meanwhile
+    assert await worker.poll_telegram_once() == 1
+
+    assert await worker.mail_pass() == worker.poll_seconds  # re-authorized
+    assert "Mail access is back" in tg.sent("sendMessage")[-1]["text"]
+    assert world.mailbox.processed == {"<tender-1@example>"}
+
+
+async def test_without_a_group_notices_reach_the_first_dispatcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    config = make_config(dispatchers=[{"name": "Anna", "telegram_id": ANNA}])
+    tg = FakeTelegram()
+    bot = TelegramBot(tenant_id="test", transport=tg.transport(), retry_delays=(0,))
+    notifier = TelegramNotifier(bot, config, SystemDB(str(tmp_path / "system.sqlite")))
+    await notifier.notice("⚠️ Mail access refused")
+    (sent,) = tg.sent("sendMessage")
+    assert sent["chat_id"] == str(ANNA)
+
+
+# --- the bot client ------------------------------------------------------------------
+
+
+async def test_rate_limits_wait_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    tg = FakeTelegram()
+    tg.fail = [{"error_code": 429, "description": "Too Many Requests",
+                "parameters": {"retry_after": 0}}]  # fmt: skip
+    bot = TelegramBot(tenant_id="t", transport=tg.transport(), retry_delays=(0,))
+    assert await bot.send_message(1, "hi") == 101
+
+
+async def test_bot_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    tg = FakeTelegram()
+    bot = TelegramBot(tenant_id="t", transport=tg.transport(), retry_delays=())
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    with pytest.raises(AuthenticationError, match="TELEGRAM_BOT_TOKEN"):
+        await bot.get_me()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "wrong")
+    with pytest.raises(AuthenticationError, match="Unauthorized"):
+        await bot.get_me()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    tg.fail = [{"error_code": 400, "description": "Bad Request: chat not found"}]
+    with pytest.raises(PortError, match="chat not found"):
+        await bot.send_message(5, "x")
+    with pytest.raises(ValueError, match="64 bytes"):
+        keyboard([[("x", "y" * 65)]])
+
+
+async def test_who_wrote_lists_people_and_groups_without_confirming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    tg = FakeTelegram()
+    tg.say(ANNA, "/start")
+    tg.updates.append({"update_id": 50, "message": {
+        "from": {"id": BORIS, "first_name": "Boris", "username": "boris_d"},
+        "chat": {"id": -100555, "type": "supergroup", "title": "Dispatch"}, "text": "/id",
+    }})  # fmt: skip
+    tg.updates.append({"update_id": 51, "message": {
+        "from": {"id": 7, "is_bot": True}, "chat": {"id": 7, "type": "private"}, "text": "x",
+    }})  # fmt: skip
+    bot = TelegramBot(tenant_id="t", transport=tg.transport())
+    people, groups = who_wrote(await bot.get_updates(None, wait=0))
+    assert people == {ANNA: "?", BORIS: "Boris (@boris_d)"}  # bots are left out
+    assert groups == {-100555: "Dispatch"}
+    assert "offset" not in tg.sent("getUpdates")[0]  # nothing confirmed: the worker still sees them
+
+
+async def test_the_token_never_reaches_the_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
+    bot = TelegramBot(tenant_id="t", transport=FakeTelegram().transport())
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        logging.getLogger("httpx").info(
+            'HTTP Request: %s %s "%s"', "POST", f"https://api.telegram.org/bot{TOKEN}/getMe", "200"
+        )
+        await bot.get_me()
+    assert TOKEN not in caplog.text and "/bot***/getMe" in caplog.text

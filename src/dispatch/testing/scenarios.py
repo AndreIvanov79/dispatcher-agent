@@ -16,6 +16,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from dispatch.extraction import run_template_parsers
+from dispatch.intake import triage_by_rules
 
 _LOAD_ID = re.compile(r"\bld_[0-9a-f]+\b")
 
@@ -103,6 +104,29 @@ def template_extraction(text: str) -> dict[str, Any]:
         raise ValueError("offline mode only understands emails a template parser recognizes")
     data: dict[str, Any] = parsed[1].model_dump(mode="json")
     return data
+
+
+TRIAGE_KEYWORDS = (
+    ("rate_confirmation", ("rate confirmation", "rate con ", "load confirmation")),
+    ("load_update", ("cancel", "reschedul", "updated appointment", "new appointment")),
+    ("load_offer", ("load available", "can you cover", "need a truck", "if you have a truck")),
+    ("carrier_message", ("truck available", "trucks available", "my driver", "our driver")),
+)
+
+
+def template_triage(text: str) -> dict[str, Any]:
+    """Answers like the intake agent: template parsers, then keywords (offline demo)."""
+    found = triage_by_rules(text)
+    if found is not None:
+        return found[0].model_dump(mode="json")
+    low = text.lower()
+    for category, words in TRIAGE_KEYWORDS:
+        if any(w in low for w in words):
+            reason = f"offline: mentions {next(w for w in words if w in low).strip()!r}"
+            return {"category": category, "confidence": "medium", "reason": reason,
+                    "shipment_ids": []}  # fmt: skip
+    return {"category": "other", "confidence": "low", "reason": "offline: no rule matched",
+            "shipment_ids": []}  # fmt: skip
 
 
 def fixed_extraction(payload: dict[str, Any]) -> Extractor:

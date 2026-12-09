@@ -1,0 +1,49 @@
+{
+  "input": "fixtures/emails/rate_confirmation_anon.txt",
+  "expected": {
+    "document_type": "rate_confirmation",
+    "customer_name": "Blue Peak Brokerage",
+    "shipment_id": "BP-90311",
+    "references": [],
+    "equipment": "V",
+    "commodity": null,
+    "weight_lbs": 41500,
+    "linehaul_rate_usd": 1425.0,
+    "response_required_by_local": null,
+    "response_timezone": null,
+    "stops": [
+      {
+        "sequence": 1,
+        "type": "pickup",
+        "facility_account": null,
+        "facility_name": "Harbor Paper Mill",
+        "address_line": null,
+        "city": "Savannah",
+        "state": "GA",
+        "postal_code": "31408",
+        "phone": null,
+        "appointment_local": "2025-12-15T09:00",
+        "timezone": "America/New_York"
+      },
+      {
+        "sequence": 2,
+        "type": "delivery",
+        "facility_account": null,
+        "facility_name": "Midland Print Co",
+        "address_line": null,
+        "city": "Charlotte",
+        "state": "NC",
+        "postal_code": "28208",
+        "phone": null,
+        "appointment_local": "2025-12-16T14:00",
+        "timezone": "America/New_York"
+      }
+    ],
+    "special_instructions": [
+      "Driver must call the tracking line at pickup",
+      "Detention after 2 hours free"
+    ],
+    "low_confidence_fields": []
+  },
+  "notes": "Synthetic rate confirmation, no street addresses, no stated timezone (GA and NC are wholly Eastern). Needs review by a dispatcher before it gates anything."
+}

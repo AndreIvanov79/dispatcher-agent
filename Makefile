@@ -2,7 +2,7 @@ PG_URL ?= postgresql://dispatch:dispatch@localhost:5433/dispatch
 TENDER ?= tests/fixtures/emails/tender_starred_anon.txt
 
 .PHONY: install fmt lint typecheck test test-postgres test-live check \
-        db-up db-down spike-offline spike-live clean-data
+        db-up db-down spike-offline spike-live worker worker-offline eval clean-data
 
 install:            ## dependencies, including dev tools
 	uv sync
@@ -42,6 +42,16 @@ spike-offline:      ## spike without API calls (RUNTIME=langchain|anthropic); co
 
 spike-live:         ## spike on the models from the tenant config (RUNTIME=anthropic needs ANTHROPIC_API_KEY)
 	uv run dispatch-spike --runtime $(RUNTIME) run $(TENDER)
+
+worker:             ## the service: mail → loads → Telegram (config/tenant.yaml, .env)
+	uv run dispatch-spike worker
+
+worker-offline:     ## one mail pass with scripted models
+	uv run dispatch-spike worker --once --offline
+
+eval:               ## golden-set accuracy on the tenant's models (paid calls)
+	uv run dispatch-spike eval extraction
+	uv run dispatch-spike eval intake
 
 clean-data:         ## drop local demo data and checkpoints (data/*.sqlite)
 	rm -f data/*.sqlite

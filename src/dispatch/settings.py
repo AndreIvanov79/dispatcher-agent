@@ -12,6 +12,12 @@ class Settings(BaseSettings):
 
     tenant_config: Path = Path("config/tenant.yaml")
     checkpointer_url: str = "sqlite:///data/checkpoints.sqlite"
+    # Technical database: processed emails, idempotency, assignment, approvals.
+    system_db_url: str = "sqlite:///data/system.sqlite"
+    # Load sheets and email attachments kept with each load.
+    documents_dir: str = "data/documents"
+    # Worker: how often to look for new mail.
+    mail_poll_seconds: float = 30.0
     log_level: str = "INFO"
 
     def resolved_tenant_config(self) -> Path:

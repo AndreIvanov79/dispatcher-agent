@@ -1,0 +1,314 @@
+"""The worker: new mail in, cards out, button presses back into the paused runs.
+
+    dispatch-spike worker            # mail every 30 s + Telegram long polling
+    dispatch-spike worker --once     # one mail pass, then exit (cron, debugging)
+
+Each email is claimed in the technical database (by Message-ID, across workers and
+restarts) and runs on its own graph thread. A run that crashed continues from the
+failed step on the next pass; after `max_attempts` the email is set aside and people
+are told. A button press decides an approval once, resumes the run, and the next
+approval, if any, arrives as a new card.
+
+When the mailbox refuses access (an expired or revoked Gmail consent, a changed IMAP
+password) the worker keeps running: Telegram buttons still work, people are told
+once, and mail is retried every `auth_retry_seconds` until someone re-authorizes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any, Literal
+
+from dispatch.adapters.messaging.telegram import TelegramBot, escape
+from dispatch.config import TenantConfig
+from dispatch.domain import Load
+from dispatch.flows.base import Decision, RunOutcome
+from dispatch.flows.inbound import InboundServices, mail_thread_id
+from dispatch.flows.tender_graph import TenderFlow, open_flow
+from dispatch.infra.document_store import LocalDocumentStore
+from dispatch.infra.system_db import MessageStatus, SystemDB
+from dispatch.intake import MailCategory
+from dispatch.notify import DECIDED, Notifier, RecordingNotifier, TelegramNotifier, decided_card
+from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
+from dispatch.ports.mail import MailMessage, MailProvider
+from dispatch.registry import build_providers
+from dispatch.settings import Settings
+
+log = logging.getLogger(__name__)
+
+OFFSET_COUNTER = "telegram_update_offset"
+
+
+class Worker:
+    def __init__(
+        self,
+        *,
+        config: TenantConfig,
+        flow: TenderFlow,
+        mailbox: MailProvider,
+        db: SystemDB,
+        notifier: Notifier,
+        bot: TelegramBot | None = None,
+        poll_seconds: float = 30.0,
+        batch: int = 20,
+        max_attempts: int = 3,
+        long_poll: int = 25,
+        auth_retry_seconds: float = 300.0,
+    ) -> None:
+        self.config = config
+        self.tenant = config.tenant_id
+        self.flow = flow
+        self.mailbox = mailbox
+        self.db = db
+        self.notifier = notifier
+        self.bot = bot
+        self.poll_seconds = poll_seconds
+        self.batch = batch
+        self.max_attempts = max_attempts
+        self.long_poll = long_poll
+        self.auth_retry_seconds = auth_retry_seconds
+        self.mail_refused = False
+
+    # --- loops -----------------------------------------------------------------------
+
+    async def run(self) -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self._mail_loop())
+            if self.bot is not None:
+                tasks.create_task(self._telegram_loop())
+
+    async def _mail_loop(self) -> None:
+        while True:
+            delay = await self.mail_pass()
+            await asyncio.sleep(delay)
+
+    async def mail_pass(self) -> float:
+        """One pass of the mail loop; returns the seconds to wait before the next."""
+        try:
+            await self.poll_mail_once()
+        except AuthenticationError as exc:
+            # restarting will not help: a person must re-authorize. Keep the buttons alive.
+            log.error("mail access refused, retrying in %s s: %s", self.auth_retry_seconds, exc)
+            if not self.mail_refused:
+                self.mail_refused = True
+                await self._tell(
+                    f"⚠️ Mail access refused: {exc}. New emails wait until this is fixed; "
+                    f"the worker checks again every {self.auth_retry_seconds / 60:g} min."
+                )
+            return self.auth_retry_seconds
+        except Exception:
+            log.exception("mail pass failed; retrying in %s s", self.poll_seconds)
+            return self.poll_seconds
+        if self.mail_refused:
+            self.mail_refused = False
+            await self._tell("✅ Mail access is back; new emails are processed again.")
+        return self.poll_seconds
+
+    async def _tell(self, text: str) -> None:
+        try:
+            await self.notifier.notice(text)
+        except Exception:  # Telegram may be the thing that is down
+            log.exception("could not send the notice: %s", text)
+
+    async def _telegram_loop(self) -> None:
+        while True:
+            try:
+                await self.poll_telegram_once()
+            except AuthenticationError:
+                raise
+            except Exception:
+                log.exception("Telegram poll failed; retrying in 5 s")
+                await asyncio.sleep(5)
+
+    # --- mail ------------------------------------------------------------------------
+
+    async def poll_mail_once(self) -> int:
+        """Process every new email; returns how many were processed."""
+        messages = await self.mailbox.list_unprocessed(limit=self.batch)
+        for msg in messages:
+            await self.handle_email(msg)
+        return len(messages)
+
+    async def handle_email(self, msg: MailMessage) -> RunOutcome | None:
+        record = await self.db.aclaim_message(
+            self.tenant, msg.message_id, provider_ref=msg.provider_ref
+        )
+        if record is None:  # handled before; only the mailbox mark was lost
+            await self.mailbox.mark_processed(msg)
+            return None
+        thread = mail_thread_id(self.tenant, msg.message_id)
+        try:
+            outcome = await self.flow.process(thread, msg)
+            if outcome.status == "failed":
+                raise RuntimeError(outcome.error or "the run failed")
+        except Exception as exc:
+            log.exception("email %s failed (attempt %s)", msg.message_id, record.attempts)
+            await self.db.afinish_message(
+                self.tenant, msg.message_id, "failed", thread_id=thread, error=str(exc)[:1000]
+            )
+            if record.attempts >= self.max_attempts:
+                await self.mailbox.mark_processed(msg)  # set aside: a person looks at it
+                await self.notifier.notice(
+                    f"⚠️ Could not process the email “{msg.subject}” from {msg.sender} "
+                    f"after {record.attempts} attempts: {exc}"
+                )
+            return None
+        category = outcome.values.get("category")
+        status: MessageStatus = "ignored" if category == MailCategory.OTHER else "done"
+        await self.db.afinish_message(
+            self.tenant,
+            msg.message_id,
+            status,
+            category=category,
+            load_id=outcome.values.get("load_id"),
+            thread_id=thread,
+        )
+        await self.mailbox.mark_processed(msg)
+        await self.after_run(outcome)
+        return outcome
+
+    async def after_run(self, outcome: RunOutcome, *, resumed: bool = False) -> None:
+        load = await self._load(outcome.values.get("load_id"))
+        if outcome.status == "paused":
+            for approval in outcome.approvals:
+                await self.notifier.approval(outcome.thread_id, approval, load)
+        elif outcome.status == "failed":
+            await self.notifier.notice(f"⚠️ The run stopped: {outcome.error}", load)
+        elif resumed and load is not None:
+            await self.notifier.notice(summary(load, outcome.values), load)
+
+    async def _load(self, load_id: str | None) -> Load | None:
+        if not load_id:
+            return None
+        try:
+            return await self.flow.providers.storage.get(load_id)
+        except NotFoundError:
+            return None
+
+    # --- Telegram --------------------------------------------------------------------
+
+    async def poll_telegram_once(self) -> int:
+        assert self.bot is not None
+        offset = await asyncio.to_thread(self.db.get_counter, self.tenant, OFFSET_COUNTER)
+        updates = await self.bot.get_updates(offset, wait=self.long_poll)
+        for update in updates:
+            # confirm first: a poison update must not block the queue forever
+            await asyncio.to_thread(
+                self.db.set_counter, self.tenant, OFFSET_COUNTER, update["update_id"] + 1
+            )
+            try:
+                await self.handle_update(update)
+            except Exception:
+                log.exception("Telegram update %s failed", update.get("update_id"))
+        return len(updates)
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        assert self.bot is not None
+        if callback := update.get("callback_query"):
+            await self.handle_button(callback)
+            return
+        message = update.get("message") or {}
+        text = (message.get("text") or "").strip()
+        if text.split(" ")[0].split("@")[0] in ("/start", "/id"):
+            user = message.get("from", {})
+            known = self.config.dispatcher_by_telegram(user.get("id", 0))
+            reply = f"Your Telegram id: <code>{user.get('id')}</code>"
+            reply += (
+                f"\nYou are {escape(known.name)}: load cards and approvals come here."
+                if known
+                else "\nAsk your admin to add it to DISPATCHERS in .env (Name:id)."
+            )
+            await self.bot.send_message(message["chat"]["id"], reply)
+
+    async def handle_button(self, callback: dict[str, Any]) -> None:
+        assert self.bot is not None
+        answer = self.bot.answer_callback
+        kind, _, rest = (callback.get("data") or "").partition(":")
+        token, _, pressed = rest.partition(":")
+        if kind != "ap" or pressed not in ("approve", "reject"):
+            await answer(callback["id"], "Unknown button")
+            return
+        decision: Literal["approve", "reject"] = "approve" if pressed == "approve" else "reject"
+        person = self.config.dispatcher_by_telegram(callback["from"]["id"])
+        if person is None:
+            await answer(callback["id"], "You are not on the dispatcher list")
+            return
+        card = await asyncio.to_thread(self.db.get_card, token)
+        if card is None or card.tenant_id != self.tenant:
+            await answer(callback["id"], "Unknown or expired approval")
+            return
+        if not await asyncio.to_thread(self.db.decide_card, token, decision, person.name):
+            await answer(callback["id"], "Already decided")
+            return
+        message = callback.get("message") or {}
+        shown = escape(message.get("text") or "")
+        reason = f"rejected by {person.name} in Telegram" if decision == "reject" else None
+        try:
+            outcome = await self.flow.resume(
+                card.thread_id, {card.approval_id: Decision(type=decision, message=reason)}
+            )
+        except ValueError as exc:  # no longer pending: answered elsewhere
+            await asyncio.to_thread(self.db.reopen_card, token)
+            await asyncio.to_thread(self.db.decide_card, token, "expired", person.name)
+            if message:
+                await self.bot.edit_text(message["chat"]["id"], message["message_id"],
+                                         f"{shown}\n\n⌛ No longer pending")  # fmt: skip
+            await answer(callback["id"], str(exc)[:200])
+            return
+        except Exception:
+            await asyncio.to_thread(self.db.reopen_card, token)  # let them press again
+            await answer(callback["id"], "Failed; try again")
+            raise
+        if message:
+            await self.bot.edit_text(
+                message["chat"]["id"], message["message_id"],
+                decided_card(shown, decision, person.name),
+            )  # fmt: skip
+        await answer(callback["id"], DECIDED[decision])
+        await self.after_run(outcome, resumed=True)
+
+
+def summary(load: Load, values: dict[str, Any]) -> str:
+    name = load.refs.shipment_id or load.id
+    parts = [f"Shipment {name}: {load.status.value}"]
+    if decision := values.get("tender_decision"):
+        parts.append(f"tender {decision}")
+    if posting := values.get("posting_summary"):
+        parts.append(str(posting))
+    return " · ".join(parts)
+
+
+@asynccontextmanager
+async def open_worker(
+    config: TenantConfig, settings: Settings, *, offline: bool = False
+) -> AsyncIterator[Worker]:
+    db = SystemDB(settings.system_db_url)
+    providers = build_providers(config)
+    mailbox = providers.first(Port.MAIL, Capability.MAIL_READ)
+    bot = next((m for m in providers.all(Port.MESSAGING) if isinstance(m, TelegramBot)), None)
+    notifier: Notifier = TelegramNotifier(bot, config, db) if bot else RecordingNotifier()
+    services = InboundServices(
+        notifier=notifier,
+        document_store=LocalDocumentStore(settings.documents_dir),
+        rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
+    )
+    async with open_flow(
+        config,
+        state_url=settings.checkpointer_url,
+        offline=offline,
+        providers=providers,
+        idempotency=db.idempotency_store(),
+        services=services,
+    ) as flow:
+        yield Worker(
+            config=config,
+            flow=flow,
+            mailbox=mailbox,
+            db=db,
+            notifier=notifier,
+            bot=bot,
+            poll_seconds=settings.mail_poll_seconds,
+        )

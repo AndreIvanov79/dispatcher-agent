@@ -88,3 +88,7 @@ class CapabilityNotSupportedError(PortError):
 
 class ProviderUnavailableError(PortError):
     """Transient failure (timeout, rate limit, 5xx); safe to retry."""
+
+
+class AuthenticationError(PortError):
+    """Credentials are missing, revoked or lack a permission; a person must fix them."""

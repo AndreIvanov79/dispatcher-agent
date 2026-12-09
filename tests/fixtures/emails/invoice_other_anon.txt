@@ -1,0 +1,12 @@
+From: Billing <billing@fuelcard-services.example>
+To: dispatch@acme-freight.example
+Subject: Your statement for November is ready
+
+Hello,
+
+Your fuel card statement for November 2025 is now available in the online portal.
+Statement total: $18,402.17. Payment is due by 12/20/2025.
+
+To avoid late fees, please make sure autopay is enabled.
+
+Fuel Card Services

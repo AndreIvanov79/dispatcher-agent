@@ -3,6 +3,12 @@
     dispatch-spike run tests/fixtures/emails/tender_starred_anon.txt --offline
     dispatch-spike resume --thread <id> --decision approve --offline
     dispatch-spike show --thread <id>
+    dispatch-spike mail auth --client-secret ~/keys/client_secret.json   # Gmail consent
+    dispatch-spike mail check                                            # list new mail
+    dispatch-spike worker [--once]           # the service: mail → loads → Telegram cards
+    dispatch-spike telegram me               # check the bot token
+    dispatch-spike telegram ids              # who wrote to the bot: lines for .env
+    dispatch-spike eval extraction|intake    # accuracy on the golden set (paid calls)
 
 `--runtime langchain|anthropic` overrides the tenant's agent runtime. `run` stops at the
 first approval; `resume` continues it, typically from another process, which shows
@@ -23,10 +29,12 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from dispatch.config import TenantConfig
+from dispatch.config import ProviderConfig, TenantConfig
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.tender_graph import open_flow
+from dispatch.ports.base import AuthenticationError, Port
 from dispatch.ports.mail import MailMessage
+from dispatch.registry import create_adapter
 from dispatch.settings import Settings
 
 
@@ -56,11 +64,15 @@ def _decision(args: argparse.Namespace, current: dict[str, Any]) -> Decision:
 
 
 def _flow(args: argparse.Namespace, settings: Settings, config: TenantConfig, **kw: Any) -> Any:
+    from dispatch.flows.inbound import InboundServices
+    from dispatch.infra.document_store import LocalDocumentStore
+
     return open_flow(
         config,
         state_url=settings.checkpointer_url,
         runtime=args.runtime,
         offline=getattr(args, "offline", False),
+        services=InboundServices(document_store=LocalDocumentStore(settings.documents_dir)),
         **kw,
     )
 
@@ -106,6 +118,109 @@ async def _show(args: argparse.Namespace, settings: Settings, config: TenantConf
             print(f"load {load.id}: status={load.status.value} lane={load.lane()}")
 
 
+def _mail_config(config: TenantConfig, provider: str | None) -> ProviderConfig:
+    configured = config.providers.get(Port.MAIL, [])
+    for pc in configured:
+        if provider is None or pc.provider == provider:
+            return pc
+    if provider:
+        return ProviderConfig(provider=provider)
+    sys.exit("no mail provider in the tenant config (providers.mail)")
+
+
+async def _mail_auth(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.infra.env_file import env_path
+    from dispatch.infra.google_oauth import ENV_NAMES, GMAIL_SCOPES, authorize
+
+    pc = _mail_config(config, "gmail")
+    names = tuple(
+        pc.options.get(option, default)
+        for option, default in zip(
+            ("client_id_env", "client_secret_env", "refresh_token_env"), ENV_NAMES, strict=True
+        )
+    )
+    env_file = Path(args.env_file) if args.env_file else env_path()
+    email = await asyncio.to_thread(
+        authorize, args.client_secret, GMAIL_SCOPES, env_file=env_file, names=names
+    )
+    print(f"authorized {email}; {', '.join(names)} saved to {env_file}")
+    print("the client JSON is no longer needed here: keep it outside the project")
+
+
+async def _mail_check(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    pc = _mail_config(config, args.provider)
+    box = create_adapter(Port.MAIL, pc, tenant_id=config.tenant_id)
+    messages = await box.list_unprocessed(limit=args.limit)
+    print(f"{len(messages)} unprocessed message(s) in {pc.provider} (nothing was changed):")
+    for m in messages:
+        files = ", ".join(a.filename for a in m.attachments)
+        print(f"  {m.received_at:%Y-%m-%d %H:%M} {m.sender}: {m.subject}")
+        print(f"      {m.message_id}" + (f"  [{files}]" if files else ""))
+
+
+async def _worker(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.worker import open_worker
+
+    async with open_worker(config, settings, offline=args.offline) as worker:
+        if args.once:
+            count = await worker.poll_mail_once()
+            print(f"processed {count} email(s)")
+            return
+        bot = "Telegram on" if worker.bot else "no Telegram (providers.messaging)"
+        print(f"worker for {config.tenant_id}: mail every {worker.poll_seconds:g} s, {bot}")
+        await worker.run()
+
+
+def _telegram_bot(config: TenantConfig) -> Any:
+    from dispatch.adapters.messaging.telegram import TelegramBot
+
+    options = next(
+        (
+            pc.options
+            for pc in config.providers.get(Port.MESSAGING, [])
+            if pc.provider == "telegram"
+        ),
+        {},
+    )
+    return TelegramBot(tenant_id=config.tenant_id, **options)
+
+
+async def _telegram_me(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    me = await _telegram_bot(config).get_me()
+    print(f"bot @{me.get('username')} (id {me.get('id')}) is reachable")
+    print("Next: write /start to the bot (and /id in the dispatch group), then")
+    print("      dispatch-spike telegram ids")
+
+
+async def _telegram_ids(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.adapters.messaging.telegram import who_wrote
+
+    # no offset: nothing is confirmed, the worker still gets these updates
+    people, groups = who_wrote(await _telegram_bot(config).get_updates(None, wait=0))
+    if not people and not groups:
+        print("nobody wrote to the bot in the last 24 h (or a running worker already read it):")
+        print("write /start to the bot, then run this again")
+        return
+    print("for .env (pick who is a dispatcher):")
+    if people:
+        for user_id, name in people.items():
+            print(f"  # {name}: {user_id}")
+        entries = (f"{n.split(' (@')[0] if n != '?' else 'Name'}:{i}" for i, n in people.items())
+        print(f"  DISPATCHERS={','.join(entries)}")
+    for chat_id, title in groups.items():
+        print(f"  TELEGRAM_GROUP_CHAT_ID={chat_id}   # {title}")
+
+
+async def _eval(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.evals import eval_extraction, eval_intake, print_report
+
+    run = eval_extraction if args.what == "extraction" else eval_intake
+    report = await run(config, runtime=args.runtime, offline=args.offline)
+    mode = "offline" if args.offline else (args.runtime or config.runtime_for(args.what))
+    if not print_report(f"{args.what} eval ({mode})", report):
+        sys.exit(1)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="dispatch-spike", description=__doc__.splitlines()[0])
     parser.add_argument("-v", "--verbose", action="store_true", help="log audit events")
@@ -136,6 +251,32 @@ def main(argv: list[str] | None = None) -> None:
     show = sub.add_parser("show", help="print the saved state of a thread")
     show.add_argument("--thread", required=True)
 
+    mail = sub.add_parser("mail", help="mailbox setup and checks")
+    mail_sub = mail.add_subparsers(dest="mail_command", required=True)
+    auth = mail_sub.add_parser("auth", help="Gmail: browser consent, saves the token file")
+    auth.add_argument(
+        "--client-secret",
+        required=True,
+        help="OAuth client JSON (Google Cloud Console → Credentials → Desktop app)",
+    )
+    auth.add_argument("--env-file", help="where to write the credentials (default: .env)")
+    check = mail_sub.add_parser("check", help="list unprocessed mail without marking it")
+    check.add_argument("--provider", help="gmail | imap (default: the tenant's first)")
+    check.add_argument("--limit", type=int, default=20)
+
+    worker = sub.add_parser("worker", help="run the service: mail, loads, Telegram")
+    worker.add_argument("--once", action="store_true", help="one mail pass, then exit")
+    worker.add_argument("--offline", action="store_true", help="scripted models, no API calls")
+
+    telegram = sub.add_parser("telegram", help="Telegram bot checks")
+    telegram_sub = telegram.add_subparsers(dest="telegram_command", required=True)
+    telegram_sub.add_parser("me", help="check the bot token (getMe)")
+    telegram_sub.add_parser("ids", help="who wrote to the bot: lines for .env")
+
+    evals = sub.add_parser("eval", help="accuracy on the golden set (one paid call per case)")
+    evals.add_argument("what", choices=["extraction", "intake"])
+    evals.add_argument("--offline", action="store_true", help="scripted models, no API calls")
+
     args = parser.parse_args(argv)
     # Provider SDKs read API keys from the process environment, so .env is loaded into
     # it; variables already set in the shell take precedence.
@@ -143,8 +284,26 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
     settings = Settings()
     config = TenantConfig.from_yaml(settings.resolved_tenant_config())
-    handler = {"run": _run, "resume": _resume, "show": _show}[args.command]
-    asyncio.run(handler(args, settings, config))
+    command = args.command
+    if command in ("mail", "telegram"):
+        command = f"{command} {getattr(args, f'{command}_command')}"
+    handler = {
+        "run": _run,
+        "resume": _resume,
+        "show": _show,
+        "mail auth": _mail_auth,
+        "mail check": _mail_check,
+        "worker": _worker,
+        "telegram me": _telegram_me,
+        "telegram ids": _telegram_ids,
+        "eval": _eval,
+    }[command]
+    try:
+        asyncio.run(handler(args, settings, config))
+    except AuthenticationError as exc:  # credentials a person must fix: say what, not where
+        if args.verbose:
+            raise
+        sys.exit(f"error: {exc}")
 
 
 if __name__ == "__main__":

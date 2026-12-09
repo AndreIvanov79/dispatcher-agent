@@ -1,0 +1,12 @@
+{
+  "notes": "Intake labels, reviewed by a person. Inputs are synthetic or anonymized.",
+  "cases": {
+    "tender_starred_anon.txt": "load_tender",
+    "broker_offer_freeform_anon.txt": "load_offer",
+    "rate_confirmation_anon.txt": "rate_confirmation",
+    "load_update_cancel_anon.txt": "load_update",
+    "carrier_capacity_anon.txt": "carrier_message",
+    "invoice_other_anon.txt": "other",
+    "newsletter_other_anon.txt": "other"
+  }
+}

@@ -16,6 +16,7 @@ from typing import Literal
 from dispatch.config import TenantConfig
 from dispatch.domain import Direction, LoadStatus, SourceRef, transition
 from dispatch.extraction import ExtractedLoad, is_complete, run_template_parsers, to_load
+from dispatch.extraction.attachments import DocumentText, documents, render_message
 from dispatch.ports.base import Capability, Port
 from dispatch.ports.mail import MailMessage
 from dispatch.ports.rates import lane_for_load
@@ -52,8 +53,7 @@ class TenderContext:
 
 
 def render_email(msg: MailMessage) -> str:
-    header = f"From: {msg.sender}\nSubject: {msg.subject}\nDate: {msg.received_at.isoformat()}"
-    return f"{header}\n\n{msg.body_text}"
+    return render_message(msg)
 
 
 async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> dict[str, str]:
@@ -63,11 +63,12 @@ async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> di
     if existing:  # the same email delivered twice must not create a second load
         return {"load_id": existing[0].id, "extraction_source": "existing"}
 
-    parsed = None if ctx.prefer_llm else run_template_parsers(msg.body_text)
+    docs = documents(msg)
+    parsed = None if ctx.prefer_llm else _template(msg.body_text, docs)
     if parsed and is_complete(parsed[1]):
         source, extracted = f"template:{parsed[0]}", parsed[1]
     else:
-        source, extracted = "llm", await llm(render_email(msg))
+        source, extracted = "llm", await llm(render_message(msg, docs))
 
     load = to_load(
         extracted,
@@ -87,6 +88,14 @@ async def extract(ctx: TenderContext, msg: MailMessage, llm: LlmExtractor) -> di
         "document_type": extracted.document_type,
         "extraction_source": source,
     }
+
+
+def _template(body: str, docs: list[DocumentText]) -> tuple[str, ExtractedLoad] | None:
+    """A known sender's template in the body or in an attached document."""
+    for text in (body, *(d.text for d in docs if d.text)):
+        if found := run_template_parsers(text):
+            return found
+    return None
 
 
 async def is_open_tender(ctx: TenderContext, load_id: str) -> bool:

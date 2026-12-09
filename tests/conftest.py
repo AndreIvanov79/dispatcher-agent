@@ -14,6 +14,27 @@ TESTS = Path(__file__).parent
 FIXTURES = TESTS / "fixtures"
 
 
+# A deployment's own credentials and people (.env). Live test modules load .env at
+# import, so every other test runs with these removed: offline tests never see them.
+DEPLOYMENT_ENV = (
+    "DISPATCHERS",
+    "GMAIL_CLIENT_ID",
+    "GMAIL_CLIENT_SECRET",
+    "GMAIL_REFRESH_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_GROUP_CHAT_ID",
+    "IMAP_USERNAME",
+    "IMAP_PASSWORD",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_deployment_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("live") is None:
+        for name in DEPLOYMENT_ENV:
+            monkeypatch.delenv(name, raising=False)
+
+
 def fixture_text(name: str) -> str:
     return (FIXTURES / "emails" / name).read_text(encoding="utf-8")
 

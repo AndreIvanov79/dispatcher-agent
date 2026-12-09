@@ -1,0 +1,157 @@
+"""SQL storage for loads: SQLite or Postgres through SQLAlchemy Core.
+
+A load is stored as a JSON document plus indexed columns for lookups and a
+`version` column for optimistic locking. The update is guarded by the version it
+read, so two writers cannot both win, whatever the isolation level.
+
+Registered as `sqlite` (option `path`) and `postgres` (option `url` or `url_env`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, ClassVar
+
+from sqlalchemy import (
+    Column,
+    Engine,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.exc import IntegrityError
+
+from dispatch.domain import Load
+from dispatch.domain.models import utcnow
+from dispatch.infra.sql import make_engine, write_transaction
+from dispatch.ports.base import Capability, ConflictError, NotFoundError
+from dispatch.ports.storage import LoadQuery
+
+metadata = MetaData()
+
+# Same layout as the phase 0 SQLite adapter, so existing files keep working.
+loads = Table(
+    "loads",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False),
+    Column("status", String, nullable=False),
+    Column("shipment_id", String),
+    Column("source_message_id", String),
+    Column("assigned_dispatcher", String),
+    Column("version", Integer, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+    Index("loads_tenant_status", "tenant_id", "status"),
+    Index("loads_tenant_message", "tenant_id", "source_message_id"),
+    Index("loads_tenant_shipment", "tenant_id", "shipment_id"),
+)
+
+
+class SqlLoadRepository:
+    provider: ClassVar[str] = "sql"
+    capabilities: ClassVar[frozenset[Capability]] = frozenset(
+        {Capability.LOADS_READ, Capability.LOADS_WRITE}
+    )
+
+    def __init__(self, url: str, *, tenant_id: str, engine: Engine | None = None) -> None:
+        self.tenant_id = tenant_id
+        self.engine = engine or make_engine(url)
+        metadata.create_all(self.engine)
+
+    # --- port ------------------------------------------------------------------------
+
+    async def get(self, load_id: str) -> Load:
+        return await asyncio.to_thread(self._get, load_id)
+
+    async def upsert(self, load: Load, *, expected_version: int | None = None) -> Load:
+        return await asyncio.to_thread(self._upsert, load, expected_version)
+
+    async def find(self, query: LoadQuery) -> list[Load]:
+        return await asyncio.to_thread(self._find, query)
+
+    # --- implementation --------------------------------------------------------------
+
+    def _get(self, load_id: str) -> Load:
+        stmt = select(loads.c.data).where(
+            loads.c.id == load_id, loads.c.tenant_id == self.tenant_id
+        )
+        with self.engine.connect() as conn:
+            data = conn.execute(stmt).scalar_one_or_none()
+        if data is None:
+            raise NotFoundError(f"load {load_id} not found")
+        return Load.model_validate_json(data)
+
+    def _upsert(self, load: Load, expected_version: int | None) -> Load:
+        if load.tenant_id != self.tenant_id:
+            raise ValueError(f"load belongs to tenant {load.tenant_id!r}, not {self.tenant_id!r}")
+        with write_transaction(self.engine) as conn:
+            current = conn.execute(
+                select(loads.c.version, loads.c.tenant_id)
+                .where(loads.c.id == load.id)
+                .with_for_update()
+            ).one_or_none()
+            if current is not None and current.tenant_id != self.tenant_id:
+                raise ConflictError(f"load id {load.id} is taken by another tenant")
+            current_version = current.version if current else 0
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictError(
+                    f"load {load.id}: expected version {expected_version}, stored {current_version}"
+                )
+            stored = load.model_copy(
+                update={"version": current_version + 1, "updated_at": utcnow()}
+            )
+            row = self._row(stored)
+            if current is None:
+                try:
+                    conn.execute(insert(loads).values(**row))
+                except IntegrityError as exc:  # inserted concurrently
+                    raise ConflictError(f"load {load.id} was created concurrently") from exc
+            else:
+                result = conn.execute(
+                    update(loads)
+                    .where(loads.c.id == load.id, loads.c.version == current_version)
+                    .values(**row)
+                )
+                if result.rowcount != 1:
+                    raise ConflictError(f"load {load.id} changed while it was being saved")
+        return stored
+
+    def _find(self, query: LoadQuery) -> list[Load]:
+        stmt = select(loads.c.data).where(loads.c.tenant_id == self.tenant_id)
+        if query.statuses:
+            stmt = stmt.where(loads.c.status.in_([s.value for s in query.statuses]))
+        if query.shipment_id is not None:
+            stmt = stmt.where(loads.c.shipment_id == query.shipment_id)
+        if query.source_message_id is not None:
+            stmt = stmt.where(loads.c.source_message_id == query.source_message_id)
+        if query.assigned_dispatcher is not None:
+            stmt = stmt.where(loads.c.assigned_dispatcher == query.assigned_dispatcher)
+        stmt = stmt.order_by(loads.c.created_at, loads.c.id).limit(query.limit)
+        with self.engine.connect() as conn:
+            return [Load.model_validate_json(d) for d in conn.execute(stmt).scalars()]
+
+    @staticmethod
+    def _row(load: Load) -> dict[str, Any]:
+        return {
+            "id": load.id,
+            "tenant_id": load.tenant_id,
+            "status": load.status.value,
+            "shipment_id": load.refs.shipment_id,
+            "source_message_id": load.source.message_id if load.source else None,
+            "assigned_dispatcher": load.assigned_dispatcher,
+            "version": load.version,
+            "created_at": load.created_at.isoformat(),
+            "updated_at": load.updated_at.isoformat(),
+            "data": load.model_dump_json(),
+        }
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(url={self.engine.url!r}, tenant_id={self.tenant_id!r})"

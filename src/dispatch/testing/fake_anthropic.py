@@ -23,6 +23,7 @@ from dispatch.testing.scenarios import (
     Scenario,
     Turn,
     template_extraction,
+    template_triage,
 )
 
 Reply = dict[str, Any]  # {"content": [...], "stop_reason": ..., optional "stop_details", "model"}
@@ -30,8 +31,9 @@ Responder = Callable[[str, dict[str, Any]], Reply | None]  # (agent, request bod
 
 
 def agent_for(body: dict[str, Any]) -> str:
-    if (body.get("output_config") or {}).get("format"):
-        return "extraction"
+    if fmt := (body.get("output_config") or {}).get("format"):
+        fields = fmt.get("schema", {}).get("properties", {})
+        return "intake" if "category" in fields else "extraction"
     names = {t["name"] for t in body.get("tools", [])}
     if "accept_tender" in names:
         return "shipper_desk"
@@ -78,10 +80,12 @@ class FakeAnthropicAPI:
         *,
         scenarios: dict[str, Scenario] | None = None,
         extractor: Extractor = template_extraction,
+        triager: Extractor = template_triage,
         responder: Responder | None = None,
     ) -> None:
         self.scenarios = scenarios or SCENARIOS
         self.extractor = extractor
+        self.triager = triager
         self.responder = responder
         self.requests: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
@@ -117,9 +121,10 @@ class FakeAnthropicAPI:
     def _default(self, agent: str, body: dict[str, Any]) -> Reply:
         n = uuid.uuid4().hex[:12]  # unique across processes, like real ids
         thinking = {"type": "thinking", "thinking": "", "signature": f"sig-{agent}-{n}"}
-        if agent == "extraction":
+        if agent in ("extraction", "intake"):
             text = to_turns(body["messages"])[0].text
-            payload = json.dumps(self.extractor(text))
+            answer = self.extractor if agent == "extraction" else self.triager
+            payload = json.dumps(answer(text))
             return {
                 "content": [thinking, {"type": "text", "text": payload}],
                 "stop_reason": "end_turn",

@@ -1,31 +1,64 @@
 """Contract every primary-storage adapter must pass.
 
-New backends (Postgres, Google Sheets, Excel, Airtable, ...) are added to the
-`repository` fixture parameters; the tests themselves do not change.
+New backends (Excel, Airtable, ...) are added to the `repository` fixture
+parameters; the tests themselves do not change. Google Sheets runs against an
+in-memory worksheet here and against a real sheet in `tests/live`.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+from sqlalchemy import delete
 
+from dispatch.adapters.storage.sql import loads
 from dispatch.config import ProviderConfig
 from dispatch.domain import Direction, Load, LoadRefs, LoadStatus, SourceRef, transition
 from dispatch.ports.base import ConflictError, NotFoundError, Port
 from dispatch.ports.storage import LoadQuery, LoadRepository
 from dispatch.registry import create_adapter
+from tests.sheets_fake import FakeWorksheet
 
 TENANT = "contract"
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+POSTGRES_URL = os.environ.get("DISPATCH_TEST_POSTGRES_URL")
+
+
+@pytest.fixture(
+    params=[
+        "memory",
+        "sqlite",
+        "gsheets",
+        pytest.param(
+            "postgres",
+            marks=[
+                pytest.mark.postgres,
+                pytest.mark.skipif(not POSTGRES_URL, reason="DISPATCH_TEST_POSTGRES_URL not set"),
+            ],
+        ),
+    ]
+)
 def repository(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[LoadRepository]:
-    options = {"path": str(tmp_path / "loads.sqlite")} if request.param == "sqlite" else {}
-    yield create_adapter(
+    options: dict[str, Any] = {}
+    if request.param == "sqlite":
+        options = {"path": str(tmp_path / "loads.sqlite")}
+    elif request.param == "postgres":
+        options = {"url": POSTGRES_URL}
+    elif request.param == "gsheets":
+        options = {"sheet": FakeWorksheet(), "retry_delays": ()}
+    repo = create_adapter(
         Port.STORAGE, ProviderConfig(provider=request.param, options=options), tenant_id=TENANT
     )
+    if request.param == "postgres":  # a shared database: start from an empty tenant
+        with repo.engine.begin() as conn:
+            conn.execute(delete(loads).where(loads.c.tenant_id == TENANT))
+    yield repo
 
 
 def _load(shipment_id: str = "S1", message_id: str | None = None) -> Load:
@@ -73,3 +106,22 @@ async def test_returned_objects_are_copies(repository: LoadRepository) -> None:
     stored = await repository.upsert(_load())
     stored.refs.po_numbers.append("mutated")
     assert (await repository.get(stored.id)).refs.po_numbers == []
+
+
+async def test_concurrent_writers_of_one_version_cannot_both_win(
+    repository: LoadRepository,
+) -> None:
+    first = await repository.upsert(_load())
+    attempts = [transition(first, LoadStatus.PARSED), transition(first, LoadStatus.CANCELLED)]
+    results = await asyncio.gather(
+        *(repository.upsert(a, expected_version=1) for a in attempts), return_exceptions=True
+    )
+    assert sorted(type(r).__name__ for r in results) == ["ConflictError", "Load"]
+    winner = next(r for r in results if isinstance(r, Load))
+    assert (await repository.get(first.id)).status is winner.status
+
+
+async def test_tenants_are_isolated(repository: LoadRepository, tmp_path: Path) -> None:
+    stored = await repository.upsert(_load())
+    with pytest.raises(ValueError, match="tenant"):
+        await repository.upsert(stored.model_copy(update={"tenant_id": "someone-else"}))

@@ -11,6 +11,7 @@ inside a flow runs on one of two runtimes:
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,7 +24,7 @@ from dispatch.runtime_langchain.providers import find_preset, split_model
 
 AgentRuntime = Literal["langchain", "anthropic"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
-AGENTS = ("extraction", "shipper_desk", "loadboard")
+AGENTS = ("intake", "extraction", "shipper_desk", "loadboard")
 
 
 class ProviderConfig(BaseModel):
@@ -156,6 +157,34 @@ class AnthropicSettings(BaseModel):
 # --- Tenant ---------------------------------------------------------------------------
 
 
+class DispatcherConfig(BaseModel):
+    """A person who gets load cards and answers approvals."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    telegram_id: int | None = Field(
+        default=None, description="Telegram user id: their private chat and who may press buttons"
+    )
+    active: bool = True  # inactive dispatchers keep their history but get no new loads
+
+
+DISPATCHERS_ENV = "DISPATCHERS"
+
+
+def dispatchers_from_env(value: str | None) -> list[DispatcherConfig]:
+    """`Anna:111111111, Boris:222222222` → dispatchers with their Telegram ids."""
+    people = []
+    for item in (value or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, user_id = item.rpartition(":")
+        if not sep or not name.strip() or not user_id.strip().lstrip("-").isdigit():
+            raise ValueError(f"{DISPATCHERS_ENV}: expected Name:telegram_id, got {item.strip()!r}")
+        people.append(DispatcherConfig(name=name.strip(), telegram_id=int(user_id)))
+    return people
+
+
 class TenantConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -170,9 +199,26 @@ class TenantConfig(BaseModel):
     agent_runtime_overrides: dict[str, AgentRuntime] = Field(default_factory=dict)
     langchain: LangChainSettings = Field(default_factory=LangChainSettings)
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
+    # New loads are assigned round-robin among the active dispatchers. Who they are
+    # (names and Telegram ids) is the deployment's data: it comes from .env
+    # (DISPATCHERS), never from the YAML; see from_yaml.
+    dispatchers: list[DispatcherConfig] = Field(default_factory=list)
+
+    @property
+    def active_dispatchers(self) -> list[DispatcherConfig]:
+        return [d for d in self.dispatchers if d.active]
+
+    def dispatcher(self, name: str | None) -> DispatcherConfig | None:
+        return next((d for d in self.dispatchers if d.name == name), None)
+
+    def dispatcher_by_telegram(self, user_id: int) -> DispatcherConfig | None:
+        return next((d for d in self.dispatchers if d.telegram_id == user_id), None)
 
     @model_validator(mode="after")
     def _validate(self) -> TenantConfig:
+        names = [d.name for d in self.dispatchers]
+        if len(set(names)) != len(names):
+            raise ValueError(f"dispatcher names must be unique: {names}")
         if Port.STORAGE in self.providers:
             raise ValueError("configure the primary database under `storage`, not `providers`")
         for agent in {*AGENTS, *self.langchain.agents, *self.anthropic.agents}:
@@ -187,6 +233,15 @@ class TenantConfig(BaseModel):
         return self.agent_runtime_overrides.get(agent, self.agent_runtime)
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> TenantConfig:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    def from_yaml(cls, path: str | Path, environ: Mapping[str, str] | None = None) -> TenantConfig:
+        """The YAML holds settings; people, ids and credentials come from the
+        environment (.env), so a config file can be shared without them."""
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        if "dispatchers" in data:
+            raise ValueError(
+                f"{path}: dispatchers go to .env, not the config: "
+                f"{DISPATCHERS_ENV}=Anna:111111111,Boris:222222222"
+            )
+        env = os.environ if environ is None else environ
+        data["dispatchers"] = dispatchers_from_env(env.get(DISPATCHERS_ENV))
         return cls.model_validate(data)

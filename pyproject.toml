@@ -16,6 +16,9 @@ dependencies = [
     "httpx>=0.27,<1",
     "python-dotenv>=1.0",
     "anthropic>=2.18,<3",
+    "sqlalchemy>=2.0,<3",
+    "pypdf>=5",
+    "fpdf2>=2.8",
 ]
 
 [project.scripts]
@@ -49,6 +52,13 @@ openrouter = [
 meta = [
     "langchain-meta>=0.5.0",
 ]
+sheets = [
+    "google-auth>=2.30",
+    "gspread>=6.1",
+]
+gmail = [
+    "google-auth-oauthlib>=1.2",
+]
 
 [dependency-groups]
 dev = [
@@ -63,6 +73,8 @@ dev = [
     "langchain-openrouter>=0.3.0",
     "langchain-meta>=0.5.0",
     "langchain-mistralai>=1.2.0",
+    "gspread>=6.1",
+    "google-auth-oauthlib>=1.2",
 ]
 
 [build-system]

@@ -240,6 +240,7 @@ async def test_runtimes_can_be_mixed_per_agent() -> None:
         config, state_url="memory", offline=True, prefer_llm=True, anthropic_client=api.client()
     ) as flow:
         assert flow.runtimes == {
+            "intake": "anthropic",
             "extraction": "langchain",
             "shipper_desk": "anthropic",
             "loadboard": "anthropic",

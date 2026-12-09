@@ -24,7 +24,7 @@ from dispatch.runtime_anthropic.client import (
 )
 from dispatch.runtime_langchain.extraction import langchain_extractor
 from dispatch.runtime_langchain.models import build_chat_model
-from tests.conftest import fixture_text, golden
+from tests.conftest import TESTS, fixture_text, golden
 
 pytestmark = pytest.mark.live
 load_dotenv(override=False)  # keys from .env, as the CLI does
@@ -80,3 +80,26 @@ async def test_langchain_extraction_with_configured_model() -> None:
     got = await extract(fixture_text("tender_starred_anon.txt"))
     # not every model is held to the full golden set; the wiring is what matters
     assert got.shipment_id == "30100001"
+
+
+@pytest.mark.skipif(not TEST_MODEL, reason="DISPATCH_TEST_MODEL not set")
+async def test_langchain_field_accuracy_on_the_golden_set() -> None:
+    """The phase 1 bar: 95% of fields across the golden set (one call per case)."""
+    from dispatch.evals import TARGET, eval_extraction, print_report
+    from tests.conftest import make_config
+
+    config = make_config(
+        langchain={
+            "agents": {
+                "default": {
+                    "model": TEST_MODEL,
+                    "base_url": os.environ.get("DISPATCH_TEST_BASE_URL"),
+                    "options": {"temperature": 0},
+                }
+            }
+        }
+    )
+    report = await eval_extraction(config, runtime="langchain", evals_dir=TESTS / "evals")
+    print_report(f"extraction eval ({TEST_MODEL})", report)
+    assert not [c.name for c in report.cases if c.error]
+    assert report.total.accuracy >= TARGET

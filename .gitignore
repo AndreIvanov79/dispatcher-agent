@@ -24,6 +24,7 @@ dist/
 *.egg-info/
 
 # Local data
+config/tenant.yaml
 data/
 *.sqlite
 *.sqlite3

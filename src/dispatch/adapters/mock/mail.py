@@ -25,9 +25,9 @@ class MockMailbox(CallRecorder):
         self._record("list_unprocessed", limit=limit)
         return [m for m in self.inbox if m.message_id not in self.processed][:limit]
 
-    async def mark_processed(self, message_id: str) -> None:
-        self._record("mark_processed", message_id=message_id)
-        self.processed.add(message_id)
+    async def mark_processed(self, message: MailMessage) -> None:
+        self._record("mark_processed", message_id=message.message_id)
+        self.processed.add(message.message_id)
 
     async def send(self, mail: OutgoingMail) -> str:
         self._record("send", to=mail.to, subject=mail.subject)
