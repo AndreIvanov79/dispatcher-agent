@@ -1,68 +1,65 @@
-"""The inbound graph on LangGraph (one thread per email), with a runtime per agent.
+"""The inbound graph on LangGraph (one thread per email), and the facade over it and
+the per-load graph (`lifecycle_graph.py`).
 
     intake ─(carries a load)→ extract → assign → documents → notify
-           │                    → (brokered tender?) → price → shipper_desk
-           │                    → (accepted?) → loadboard → END
+           │                    → (brokered tender?) → handoff → END
+           │                       ⇒ the load's own run starts on `tenant:load:<id>`
            ├─(update, carrier)→ notice → END
            └─(other)→ END
 
 LangGraph owns the flow: state, checkpoints, and the pause while a dispatcher
-decides. Each agent step runs on the runtime the tenant picked:
+decides. Agent steps run on the runtime the tenant picked (`agent_steps.py`).
 
-- `langchain`: a `create_agent` graph inside the node. A tool call that needs
-  approval raises `interrupt()` inside the agent and pauses this graph.
-- `anthropic`: a Claude agent loop on the Anthropic SDK inside the node. When it
-  needs approval it returns its state (`AgentRun`, kept in the graph state) and
-  the graph moves to an approval node that raises `interrupt()`; the decision
-  takes it back to the agent node, which continues the same conversation.
-
-Either way a paused run lives in the checkpointer, and `resume` continues it from
-any process.
+An email's thread hands over to its load's thread: `start`/`process` return the
+load run's outcome (with the email's values), and `resume`/`status` on the email's
+thread reach the load's run, so a caller can keep using the thread it started.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated, Any, TypedDict
+from typing import Any, TypedDict
 
 from anthropic import AsyncAnthropic
 from langchain_core.exceptions import ModelRefusalError
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command
 
 from dispatch.config import AgentRuntime, TenantConfig
 from dispatch.extraction import ExtractedLoad
 from dispatch.flows import inbound, tender
+from dispatch.flows.agent_steps import AgentSteps, ModelFactory
 from dispatch.flows.base import ApprovalRequest, Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices
+from dispatch.flows.lifecycle_graph import (
+    LOAD_VALUES,
+    build_lifecycle,
+    is_load_thread,
+    is_wait,
+    load_thread_id,
+)
 from dispatch.flows.structured import structured_call
 from dispatch.infra.audit import AuditSink, MemoryAuditLog
 from dispatch.infra.checkpointer import open_checkpointer
-from dispatch.infra.idempotency import IdempotencyStore, MemoryIdempotencyStore
+from dispatch.infra.idempotency import IdempotencyStore, MemoryIdempotencyStore, Outbox
 from dispatch.intake import LOAD_CATEGORIES, LlmTriager, MailCategory, Triage
 from dispatch.ports.mail import MailMessage
-from dispatch.prompts import load_prompt
 from dispatch.registry import Providers, build_providers
-from dispatch.runtime_anthropic.agent import AgentRun, ClaudeAgent
 from dispatch.runtime_anthropic.client import (
     ClaudeRefusalError,
     ClaudeTruncatedError,
     make_client,
-    request_params,
 )
-from dispatch.runtime_langchain.agents import build_tool_agent
 from dispatch.runtime_langchain.extraction import StructuredOutputError
 from dispatch.runtime_langchain.middleware import approval_description
 from dispatch.runtime_langchain.models import build_chat_model
 from dispatch.tools import Tool, build_tools
 
-ModelFactory = Callable[[str], BaseChatModel]
+__all__ = ["ModelFactory", "TenderFlow", "open_flow"]
+
 TENDER_AGENTS = ("intake", "extraction", "shipper_desk", "loadboard")
 VALUES = (
     "category",
@@ -73,9 +70,7 @@ VALUES = (
     "extraction_source",
     "repeat_changes",
     "repeat_updated",
-    "tender_decision",
-    "desk_summary",
-    "posting_summary",
+    "load_thread",
 )
 # Errors that end a run as "failed" instead of crashing the caller.
 RUN_FAILURES = (
@@ -84,11 +79,6 @@ RUN_FAILURES = (
     ModelRefusalError,
     StructuredOutputError,
 )
-
-
-def _merge(old: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[str, Any]:
-    """Per-agent dict channel: updates merge by agent name; None resets it."""
-    return {} if new is None else {**(old or {}), **new}
 
 
 class TenderState(TypedDict, total=False):
@@ -102,30 +92,32 @@ class TenderState(TypedDict, total=False):
     extraction_source: str | None
     repeat_changes: list[str] | None  # set when the shipment was already stored
     repeat_updated: bool | None
-    tender_decision: str | None
-    desk_summary: str | None
-    posting_summary: str | None
-    # anthropic runtime: agent name → AgentRun (JSON), and decisions waiting for it
-    claude_runs: Annotated[dict[str, Any], _merge]
-    claude_decisions: Annotated[dict[str, Any], _merge]
-
-
-@dataclass(frozen=True)
-class AgentStep:
-    spec: tender.AgentSpec
-    task: Callable[[str], str]
-    finish: Callable[[TenderState, str], Awaitable[TenderState]]
-
-
-def _final_text(result: dict[str, Any]) -> str:
-    for message in reversed(result.get("messages", [])):
-        if isinstance(message, AIMessage) and message.text:
-            return message.text
-    return ""
+    load_thread: str | None  # the load's own run took over
 
 
 def _run_config(thread_id: str) -> Any:
     return {"configurable": {"thread_id": thread_id}}
+
+
+def _error(snapshot: Any) -> str | None:
+    return next((str(t.error) for t in snapshot.tasks if getattr(t, "error", None)), None)
+
+
+def _stopped(snapshot: Any) -> bool:
+    """Stopped by an error (not paused): a step failed, or nothing is pending. An agent
+    step that failed after an approval may still list that approval as pending."""
+    return bool(snapshot.next) and (_error(snapshot) is not None or not snapshot.interrupts)
+
+
+@dataclass(frozen=True)
+class _Target:
+    """Where a thread's run lives: the graph, its thread, and the email's values when
+    an email's thread was handed over to its load."""
+
+    graph: Any
+    thread_id: str
+    keys: tuple[str, ...]
+    carried: Mapping[str, Any]
 
 
 class TenderFlow:
@@ -151,14 +143,27 @@ class TenderFlow:
         }
         self.audit = audit or MemoryAuditLog()
         self.idempotency = idempotency or MemoryIdempotencyStore()
+        self.outbox = Outbox(self.idempotency, self.audit, config.tenant_id)
         self.ctx = tender.TenderContext(config, providers, prefer_llm)
         names = dict.fromkeys(n for s in (tender.SHIPPER_DESK, tender.LOADBOARD) for n in s.tools)
-        self.tools: dict[str, Tool] = {t.name: t for t in build_tools(providers, config, names)}
+        self.tools: dict[str, Tool] = {
+            t.name: t for t in build_tools(providers, config, names, outbox=self.outbox)
+        }
         self._model_factory = model_factory or (
             lambda agent: build_chat_model(config.langchain.model_for(agent))
         )
         self._client = anthropic_client
+        self.steps = AgentSteps(
+            config=config,
+            runtimes=self.runtimes,
+            tools=self.tools,
+            model_factory=self._model_factory,
+            claude_client=self._claude_client,
+            audit=self.audit,
+            idempotency=self.idempotency,
+        )
         self.graph = self._build_graph(checkpointer)
+        self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer)
 
     # --- runtime plumbing ----------------------------------------------------------
 
@@ -166,10 +171,6 @@ class TenderFlow:
         if self._client is None:
             self._client = make_client(self.config.anthropic)
         return self._client
-
-    def _claude_params(self, agent: str, system: str) -> dict[str, Any]:
-        settings = self.config.anthropic
-        return request_params(settings.model_for(agent), settings, system=system)
 
     def _triager(self) -> LlmTriager:
         return structured_call(
@@ -190,98 +191,6 @@ class TenderFlow:
             model_factory=self._model_factory,
             claude_client=self._claude_client,
         )
-
-    def _add_agent_step(
-        self,
-        graph: StateGraph[Any],
-        step: AgentStep,
-        route: Callable[[TenderState], str],
-        destinations: list[str],
-    ) -> None:
-        name = step.spec.name
-        tools = [self.tools[n] for n in step.spec.tools if n in self.tools]
-        company = self.config.company.name
-
-        if self.runtimes[name] == "langchain":
-            lc_agent = build_tool_agent(
-                step.spec,
-                self._model_factory(name),
-                tools,
-                company=company,
-                policies=self.config.policies,
-                audit=self.audit,
-                idempotency=self.idempotency,
-            )
-
-            async def lc_node(state: TenderState) -> TenderState:
-                task = step.task(state["load_id"] or "")
-                result = await lc_agent.ainvoke({"messages": [HumanMessage(task)]})
-                return await step.finish(state, _final_text(result))
-
-            graph.add_node(name, lc_node)
-            graph.add_conditional_edges(name, route, destinations)
-            return
-
-        system = load_prompt(step.spec.prompt, company=company)
-        claude = ClaudeAgent(
-            name=name,
-            system=system,
-            tools=tools,
-            client=self._claude_client(),
-            params=self._claude_params(name, system),
-            policies=self.config.policies,
-            audit=self.audit,
-            idempotency=self.idempotency,
-            max_model_calls=step.spec.max_model_calls,
-            max_tool_calls=step.spec.max_tool_calls,
-        )
-        approval = f"{name}_approval"
-
-        async def claude_node(state: TenderState, config: RunnableConfig) -> TenderState:
-            saved = (state.get("claude_runs") or {}).get(name)
-            run = (
-                AgentRun.model_validate(saved)
-                if saved
-                else claude.start(step.task(state["load_id"] or ""))
-            )
-            raw = (state.get("claude_decisions") or {}).get(name) or {}
-            decisions = {k: Decision.model_validate(v) for k, v in raw.items()}
-            thread_id = config["configurable"]["thread_id"]
-            result = await claude.run(run, thread_id=thread_id, decisions=decisions)
-            update: TenderState = {
-                "claude_runs": {name: result.model_dump(mode="json")},
-                "claude_decisions": {name: {}},
-            }
-            if result.status == "done":
-                update.update(await step.finish(state, result.final_text))
-            return update
-
-        async def ask(state: TenderState) -> TenderState:
-            # Only interrupts happen here, so replaying this node on resume is safe.
-            decisions: dict[str, Any] = {}
-            for call in state["claude_runs"][name]["pending"]:
-                answer = interrupt(
-                    {
-                        "type": "tool_approval",
-                        "runtime": "anthropic",
-                        "tool_call_id": call["id"],
-                        "name": call["name"],
-                        "args": call["args"],
-                        "description": call["description"],
-                        "allowed_decisions": call["allowed_decisions"],
-                    }
-                )
-                decisions[call["id"]] = Decision.model_validate(answer).model_dump(mode="json")
-            return {"claude_decisions": {name: decisions}}
-
-        def after(state: TenderState) -> str:
-            paused = state["claude_runs"][name]["status"] == "paused"
-            return approval if paused else route(state)
-
-        graph.add_node(name, claude_node)
-        graph.add_node(approval, ask)
-        graph.add_conditional_edges(name, after, [approval, *destinations])
-        graph.add_edge(approval, name)
 
     # --- graph ---------------------------------------------------------------------
 
@@ -341,27 +250,16 @@ class TenderFlow:
             await inbound.notify_new_load(ctx, services, self.idempotency, load_id, category)
             return {}
 
-        async def price(state: TenderState) -> TenderState:
-            await tender.price(ctx, state["load_id"] or "")
-            return {}
+        async def after_notify(state: TenderState) -> str:
+            return "handoff" if await tender.is_open_tender(ctx, state["load_id"] or "") else END
 
-        async def after_extract(state: TenderState) -> str:
-            return "price" if await tender.is_open_tender(ctx, state["load_id"] or "") else END
-
-        async def finish_desk(state: TenderState, text: str) -> TenderState:
-            decision = await tender.tender_decision(ctx, state["load_id"] or "")
-            return {"tender_decision": decision, "desk_summary": text}
-
-        async def finish_post(state: TenderState, text: str) -> TenderState:
-            return {"posting_summary": text}
-
-        def after_desk(state: TenderState) -> str:
-            return "loadboard" if state.get("tender_decision") == "accepted" else END
+        async def handoff(state: TenderState) -> TenderState:
+            return {"load_thread": load_thread_id(self.config.tenant_id, state["load_id"] or "")}
 
         graph = StateGraph(TenderState)
         for name, node in (("intake", intake), ("notice", notice), ("extract", extract),
                            ("assign", assign), ("documents", documents), ("notify", notify),
-                           ("price", price), ("repeat", repeat)):  # fmt: skip
+                           ("handoff", handoff), ("repeat", repeat)):  # fmt: skip
             graph.add_node(name, node)
         graph.add_edge(START, "intake")
         graph.add_conditional_edges("intake", after_intake, ["extract", "notice", END])
@@ -370,17 +268,8 @@ class TenderFlow:
         graph.add_edge("repeat", END)
         graph.add_edge("assign", "documents")
         graph.add_edge("documents", "notify")
-        graph.add_conditional_edges("notify", after_extract, ["price", END])
-        graph.add_edge("price", "shipper_desk")
-        self._add_agent_step(
-            graph,
-            AgentStep(tender.SHIPPER_DESK, tender.desk_task, finish_desk),
-            after_desk,
-            ["loadboard", END],
-        )
-        self._add_agent_step(
-            graph, AgentStep(tender.LOADBOARD, tender.post_task, finish_post), lambda _: END, [END]
-        )
+        graph.add_conditional_edges("notify", after_notify, ["handoff", END])
+        graph.add_edge("handoff", END)
         return graph.compile(checkpointer=checkpointer, name="inbound")
 
     # --- API for UIs ---------------------------------------------------------------
@@ -388,23 +277,58 @@ class TenderFlow:
     async def start(self, thread_id: str, email: MailMessage) -> RunOutcome:
         # A new run on an existing thread starts clean.
         reset: dict[str, Any] = dict.fromkeys(VALUES)
-        reset.update(claude_runs=None, claude_decisions=None, email=email.model_dump(mode="json"))
-        return await self._invoke(thread_id, reset)
+        reset["email"] = email.model_dump(mode="json")
+        return await self._hand_over(await self._invoke(self._inbound(thread_id), reset))
 
     async def process(self, thread_id: str, email: MailMessage) -> RunOutcome:
         """Run an email at most once per thread: a paused or finished thread is reported
-        as it is, a run that crashed continues from the step that failed."""
+        as it is, a run that crashed continues from the step that failed. An email that
+        brought a tender makes sure its load's run started."""
+        target = self._inbound(thread_id)
         snapshot = await self.graph.aget_state(_run_config(thread_id))
         if not snapshot.values:
             return await self.start(thread_id, email)
-        if snapshot.next and not snapshot.interrupts:  # stopped by an error: retry that step
-            return await self._invoke(thread_id, None)
-        error = next((str(t.error) for t in snapshot.tasks if getattr(t, "error", None)), None)
-        return self._outcome(thread_id, snapshot.values, list(snapshot.interrupts), error)
+        if _stopped(snapshot):  # retry the step that failed
+            return await self._hand_over(await self._invoke(target, None))
+        outcome = self._outcome(target, snapshot.values, list(snapshot.interrupts))
+        return await self._hand_over(outcome)
+
+    async def start_load(self, load_id: str) -> RunOutcome:
+        """Start a load's run, at most once: an existing run is reported (or continued
+        from the step that failed)."""
+        target = self._load(load_id)
+        snapshot = await self.lifecycle.aget_state(_run_config(target.thread_id))
+        if not snapshot.values:
+            return await self._invoke(target, {"load_id": load_id})
+        if _stopped(snapshot):
+            return await self._invoke(target, None)
+        return self._outcome(target, snapshot.values, list(snapshot.interrupts))
+
+    async def deliver(
+        self, load_id: str, kind: str, payload: Mapping[str, Any] | None = None
+    ) -> RunOutcome | None:
+        """Hand an event to the load's run. None when the run is not waiting for this
+        kind (yet, or any more): the caller keeps or drops the event."""
+        target = self._load(load_id)
+        snapshot = await self.lifecycle.aget_state(_run_config(target.thread_id))
+        wait = next(
+            (
+                item
+                for item in snapshot.interrupts
+                if is_wait(item.value) and kind in item.value["waiting_for"]
+            ),
+            None,
+        )
+        if wait is None:
+            return None
+        event = {"kind": kind, "payload": dict(payload or {})}
+        self.audit.record("event.delivered", load_id=load_id, kind=kind)
+        return await self._invoke(target, Command(resume={wait.id: event}))
 
     async def resume(self, thread_id: str, decisions: Mapping[str, Decision]) -> RunOutcome:
-        snapshot = await self.graph.aget_state(_run_config(thread_id))
-        pending = {item.id: item.value for item in snapshot.interrupts}
+        target = await self._target(thread_id)
+        snapshot = await target.graph.aget_state(_run_config(target.thread_id))
+        pending = {item.id: item.value for item in snapshot.interrupts if not is_wait(item.value)}
         if not pending or set(decisions) - set(pending):
             unknown = sorted(set(decisions) - set(pending)) or ["(none pending)"]
             raise ValueError(f"no pending approval with id {', '.join(unknown)}")
@@ -413,22 +337,62 @@ class TenderFlow:
             approval_id: self._answer(pending[approval_id], decision)
             for approval_id, decision in decisions.items()
         }
-        return await self._invoke(thread_id, Command(resume=answers))
+        for approval_id, decision in decisions.items():
+            value = pending[approval_id]
+            if value.get("runtime") != "anthropic":  # the Claude agent records its own
+                self.audit.record(
+                    "approval.decision",
+                    thread_id=target.thread_id,
+                    tool=value.get("name"),
+                    approval_id=approval_id,
+                    decision=decision.type,
+                    message=decision.message,
+                    args=decision.args or value.get("args"),
+                )
+        return await self._invoke(target, Command(resume=answers))
 
     async def status(self, thread_id: str) -> RunOutcome | None:
-        snapshot = await self.graph.aget_state(_run_config(thread_id))
+        target = await self._target(thread_id)
+        snapshot = await target.graph.aget_state(_run_config(target.thread_id))
         if not snapshot.values:
             return None
-        error = next((str(t.error) for t in snapshot.tasks if getattr(t, "error", None)), None)
-        return self._outcome(thread_id, snapshot.values, list(snapshot.interrupts), error)
+        return self._outcome(target, snapshot.values, list(snapshot.interrupts), _error(snapshot))
 
-    async def _invoke(self, thread_id: str, payload: Any) -> RunOutcome:
+    # --- threads ---------------------------------------------------------------------
+
+    def _inbound(self, thread_id: str) -> _Target:
+        return _Target(self.graph, thread_id, VALUES, {})
+
+    def _load(self, load_id: str, carried: Mapping[str, Any] | None = None) -> _Target:
+        thread = load_thread_id(self.config.tenant_id, load_id)
+        return _Target(self.lifecycle, thread, LOAD_VALUES, carried or {})
+
+    async def _target(self, thread_id: str) -> _Target:
+        if is_load_thread(thread_id):
+            return _Target(self.lifecycle, thread_id, LOAD_VALUES, {})
+        snapshot = await self.graph.aget_state(_run_config(thread_id))
+        values = snapshot.values or {}
+        if values.get("load_thread") and values.get("load_id"):
+            carried = {k: v for k in VALUES if (v := values.get(k)) is not None}
+            return self._load(values["load_id"], carried)
+        return self._inbound(thread_id)
+
+    async def _hand_over(self, outcome: RunOutcome) -> RunOutcome:
+        """An email that brought a tender continues as its load's run."""
+        load_id = outcome.values.get("load_id")
+        if outcome.status != "finished" or not outcome.values.get("load_thread") or not load_id:
+            return outcome
+        started = await self.start_load(load_id)
+        return started.model_copy(update={"values": {**outcome.values, **started.values}})
+
+    async def _invoke(self, target: _Target, payload: Any) -> RunOutcome:
+        config = _run_config(target.thread_id)
         try:
-            result = await self.graph.ainvoke(payload, _run_config(thread_id))
+            result = await target.graph.ainvoke(payload, config)
         except RUN_FAILURES as exc:
-            snapshot = await self.graph.aget_state(_run_config(thread_id))
-            return self._outcome(thread_id, snapshot.values, [], str(exc))
-        return self._outcome(thread_id, result, result.get("__interrupt__") or [])
+            snapshot = await target.graph.aget_state(config)
+            return self._outcome(target, snapshot.values, [], str(exc))
+        return self._outcome(target, result, result.get("__interrupt__") or [])
 
     # --- conversions ---------------------------------------------------------------
 
@@ -458,7 +422,7 @@ class TenderFlow:
 
     def _outcome(
         self,
-        thread_id: str,
+        target: _Target,
         values: Mapping[str, Any],
         interrupts: list[Any],
         error: str | None = None,
@@ -475,14 +439,24 @@ class TenderFlow:
                 allowed_decisions=self._allowed(item.value),
             )
             for item in interrupts
+            if not is_wait(item.value)
         ]
-        status = "failed" if error else ("paused" if approvals else "finished")
+        waits = [item.value for item in interrupts if is_wait(item.value)]
+        waiting = [kind for wait in waits for kind in wait["waiting_for"]]
+        if error:
+            status = "failed"
+        elif approvals:
+            status = "paused"
+        else:
+            status = "waiting" if waiting else "finished"
+        own = {k: v for k in target.keys if (v := values.get(k)) is not None}
         return RunOutcome(
-            thread_id=thread_id,
+            thread_id=target.thread_id,
             runtimes=dict(self.runtimes),
             status=status,
             approvals=approvals,
-            values={k: v for k in VALUES if (v := values.get(k)) is not None},
+            waiting_for=waiting,
+            values={**target.carried, **own},
             error=error,
         )
 

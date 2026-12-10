@@ -3,6 +3,7 @@
     dispatch-spike run tests/fixtures/emails/tender_starred_anon.txt --offline
     dispatch-spike resume --thread <id> --decision approve --offline
     dispatch-spike show --thread <id>
+    dispatch-spike event --load <id> --kind decide_again   # queue an event for a load's run
     dispatch-spike mail auth --client-secret ~/keys/client_secret.json   # Gmail consent
     dispatch-spike mail check                                            # list new mail
     dispatch-spike worker [--once]           # the service: mail → loads → Telegram cards
@@ -14,7 +15,8 @@
 
 `--runtime langchain|anthropic` overrides the tenant's agent runtime. `run` stops at the
 first approval; `resume` continues it, typically from another process, which shows
-that a paused run lives in durable state, not in memory.
+that a paused run lives in durable state, not in memory. Runs record their actions in
+the technical database (`DISPATCH_SYSTEM_DB_URL`): audit log and outbox.
 """
 
 from __future__ import annotations
@@ -52,6 +54,9 @@ def _print_outcome(outcome: RunOutcome) -> None:
             print(f"    {item.description}")
         print(f"\nContinue with: dispatch-spike resume --thread {thread} --decision approve")
         return
+    if outcome.status == "waiting":
+        print(f"\n[{runtimes}]\nthread {thread} waits for: {', '.join(outcome.waiting_for)}")
+        return
     label = "failed" if outcome.status == "failed" else "finished"
     print(f"\n[{runtimes}]\n{label} thread {thread}:")
     if outcome.error:
@@ -68,13 +73,17 @@ def _decision(args: argparse.Namespace, current: dict[str, Any]) -> Decision:
 def _flow(args: argparse.Namespace, settings: Settings, config: TenantConfig, **kw: Any) -> Any:
     from dispatch.flows.inbound import InboundServices
     from dispatch.infra.document_store import LocalDocumentStore
+    from dispatch.infra.system_db import SystemDB
 
+    db = SystemDB(settings.system_db_url)  # resumes from another process need its outbox
     return open_flow(
         config,
         state_url=settings.checkpointer_url,
         runtime=args.runtime,
         offline=getattr(args, "offline", False),
         services=InboundServices(document_store=LocalDocumentStore(settings.documents_dir)),
+        audit=db.audit_log(config.tenant_id),
+        idempotency=db.idempotency_store(config.tenant_id),
         **kw,
     )
 
@@ -118,6 +127,19 @@ async def _show(args: argparse.Namespace, settings: Settings, config: TenantConf
         if load_id := outcome.values.get("load_id"):
             load = await flow.providers.storage.get(load_id)
             print(f"load {load.id}: status={load.status.value} lane={load.lane()}")
+
+
+async def _event(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.infra.system_db import SystemDB
+
+    payload = json.loads(args.payload or "{}")
+    db = SystemDB(settings.system_db_url)
+    added = await asyncio.to_thread(
+        db.add_event, config.tenant_id, args.load, args.kind, payload, dedupe_key=args.dedupe
+    )
+    if not added:
+        sys.exit(f"an event with dedupe key {args.dedupe} was queued before")
+    print(f"queued {args.kind} for load {args.load}; the worker hands it to the load's run")
 
 
 def _mail_config(config: TenantConfig, provider: str | None) -> ProviderConfig:
@@ -305,6 +327,12 @@ def main(argv: list[str] | None = None) -> None:
     show = sub.add_parser("show", help="print the saved state of a thread")
     show.add_argument("--thread", required=True)
 
+    event = sub.add_parser("event", help="queue an event for a load's run (the worker delivers)")
+    event.add_argument("--load", required=True, help="load id, e.g. ld_0123abcd")
+    event.add_argument("--kind", required=True, help="e.g. decide_again, post_again, offer")
+    event.add_argument("--payload", help="JSON object handed to the run")
+    event.add_argument("--dedupe", help="queue at most one event with this key")
+
     mail = sub.add_parser("mail", help="mailbox setup and checks")
     mail_sub = mail.add_subparsers(dest="mail_command", required=True)
     auth = mail_sub.add_parser("auth", help="Gmail: browser consent, saves the token file")
@@ -347,6 +375,7 @@ def main(argv: list[str] | None = None) -> None:
         "run": _run,
         "resume": _resume,
         "show": _show,
+        "event": _event,
         "mail auth": _mail_auth,
         "mail check": _mail_check,
         "worker": _worker,

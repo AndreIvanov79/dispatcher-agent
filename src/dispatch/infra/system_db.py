@@ -3,8 +3,15 @@ chose as its business database (a spreadsheet cannot do this).
 
 - `inbound_messages`: every email seen, its processing status and outcome. The
   RFC Message-ID is the key, so a redelivered or re-polled email is processed once.
-- `idempotency`: results of external actions by `thread_id:tool_call_id`, so a
-  resumed run never repeats a side effect.
+- `outbox`: every external action, recorded as started before it runs and as done
+  (with its result) after, so a resumed run never repeats it and an action cut off in
+  the middle is "in doubt" for a person to check (`infra/idempotency.py`).
+- `idempotency`: plain "sent once" marks (cards, notices); before the outbox it also
+  held tool results, which `outbox` still reads.
+- `audit_log`: what agents and steps did and decided: policy decisions, approvals,
+  every external action.
+- `events`: things a load's run waits for (an offer, a reply, "decide again"), queued
+  until the worker hands them to the run.
 - `counters`: small atomic counters (round-robin assignment).
 - `approval_cards`: approvals sent to people as chat cards. Buttons carry a short
   random token (Telegram allows 64 bytes of callback data); the row holds the thread
@@ -16,6 +23,8 @@ Postgres in production, SQLite in development (`DISPATCH_SYSTEM_DB_URL`).
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import secrets
 from datetime import datetime
 from typing import Any, Literal
@@ -38,7 +47,11 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 from dispatch.domain.models import utcnow
+from dispatch.infra.audit import AuditEntry
+from dispatch.infra.idempotency import Claim
 from dispatch.infra.sql import make_engine, write_transaction
+
+log = logging.getLogger("dispatch.audit")
 
 metadata = MetaData()
 
@@ -74,6 +87,48 @@ counters = Table(
     Column("value", Integer, nullable=False),
 )
 
+outbox = Table(
+    "outbox",
+    metadata,
+    Column("key", String, primary_key=True),
+    Column("tenant_id", String, nullable=False),
+    Column("action", String, nullable=False),
+    Column("load_id", String),
+    Column("status", String, nullable=False),  # pending | done | in_doubt
+    Column("result", Text),
+    Column("announced", Integer, nullable=False, default=0),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+)
+
+audit_log = Table(
+    "audit_log",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("tenant_id", String, nullable=False),
+    Column("event", String, nullable=False),
+    Column("thread_id", String),
+    Column("load_id", String),
+    Column("data", Text, nullable=False),
+    Column("at", String, nullable=False),
+)
+
+events = Table(
+    "events",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("tenant_id", String, nullable=False),
+    Column("load_id", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("payload", Text, nullable=False),
+    Column("dedupe_key", String),
+    Column("status", String, nullable=False),  # pending | done | dropped
+    Column("note", Text),
+    Column("created_at", String, nullable=False),
+    Column("handled_at", String),
+    UniqueConstraint("tenant_id", "dedupe_key", name="uq_event_dedupe"),
+)
+
 approval_cards = Table(
     "approval_cards",
     metadata,
@@ -97,6 +152,17 @@ MessageStatus = Literal["processing", "done", "ignored", "failed"]
 DEFAULT_LEASE_SECONDS = 600.0
 CardStatus = Literal["pending", "approve", "edit", "reject", "expired"]
 TERMINAL: frozenset[str] = frozenset({"done", "ignored"})
+EventStatus = Literal["pending", "done", "dropped"]
+
+
+def _insert_for(engine: Engine) -> Any:
+    """INSERT with ON CONFLICT for the engine's dialect."""
+    dialect = engine.dialect.name
+    if dialect == "postgresql":
+        return postgresql.insert
+    if dialect == "sqlite":
+        return sqlite.insert
+    raise NotImplementedError(f"system database on {dialect}")
 
 
 class InboundRecord(BaseModel):
@@ -125,6 +191,29 @@ class ApprovalCard(BaseModel):
     decided_by: str | None = None
     created_at: datetime
     decided_at: datetime | None = None
+
+
+class LoadEvent(BaseModel):
+    id: int
+    tenant_id: str
+    load_id: str
+    kind: str
+    payload: dict[str, Any]
+    dedupe_key: str | None = None
+    status: EventStatus
+    note: str | None = None
+    created_at: datetime
+    handled_at: datetime | None = None
+
+
+class OutboxEntry(BaseModel):
+    key: str
+    tenant_id: str
+    action: str
+    load_id: str | None = None
+    status: str
+    created_at: datetime
+    updated_at: datetime
 
 
 class SystemDB:
@@ -263,12 +352,7 @@ class SystemDB:
         return (self._bump(tenant_id, name) - 1) % size
 
     def _upsert(self) -> Any:
-        dialect = self.engine.dialect.name
-        if dialect == "postgresql":
-            return postgresql.insert
-        if dialect == "sqlite":
-            return sqlite.insert
-        raise NotImplementedError(f"system database on {dialect}")
+        return _insert_for(self.engine)
 
     def _bump(self, tenant_id: str, name: str) -> int:
         """Increment a counter in one statement: the first worker creates it, the others
@@ -368,18 +452,176 @@ class SystemDB:
         with write_transaction(self.engine) as conn:
             conn.execute(stmt)
 
-    # --- idempotency -----------------------------------------------------------------
+    # --- outbox, audit -----------------------------------------------------------------
 
-    def idempotency_store(self) -> SqlIdempotencyStore:
-        return SqlIdempotencyStore(self.engine)
+    def idempotency_store(self, tenant_id: str = "") -> SqlIdempotencyStore:
+        return SqlIdempotencyStore(self.engine, tenant_id)
+
+    def audit_log(self, tenant_id: str) -> SqlAuditLog:
+        return SqlAuditLog(self.engine, tenant_id)
+
+    def unannounced_in_doubt(self, tenant_id: str) -> list[OutboxEntry]:
+        """Actions cut off in the middle that no person was told about yet."""
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(outbox)
+                .where(
+                    (outbox.c.tenant_id == tenant_id)
+                    & (outbox.c.status == "in_doubt")
+                    & (outbox.c.announced == 0)
+                )
+                .order_by(outbox.c.updated_at)
+            )
+            return [OutboxEntry.model_validate(row._asdict()) for row in rows]
+
+    def mark_announced(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        with write_transaction(self.engine) as conn:
+            conn.execute(update(outbox).where(outbox.c.key.in_(keys)).values(announced=1))
+
+    # --- events ------------------------------------------------------------------------
+
+    def add_event(
+        self,
+        tenant_id: str,
+        load_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        dedupe_key: str | None = None,
+    ) -> bool:
+        """Queue an event for a load's run; False if one with this dedupe key exists."""
+        stmt = (
+            self._upsert()(events)
+            .values(
+                tenant_id=tenant_id,
+                load_id=load_id,
+                kind=kind,
+                payload=json.dumps(payload or {}, default=str),
+                dedupe_key=dedupe_key,
+                status="pending",
+                created_at=utcnow().isoformat(),
+            )
+            .on_conflict_do_nothing(index_elements=["tenant_id", "dedupe_key"])
+            .returning(events.c.id)
+        )
+        with write_transaction(self.engine) as conn:
+            return conn.execute(stmt).first() is not None
+
+    def pending_events(self, tenant_id: str, limit: int = 50) -> list[LoadEvent]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(events)
+                .where((events.c.tenant_id == tenant_id) & (events.c.status == "pending"))
+                .order_by(events.c.id)
+                .limit(limit)
+            )
+            return [_event(row._asdict()) for row in rows]
+
+    def finish_event(self, event_id: int, status: EventStatus, note: str | None = None) -> None:
+        with write_transaction(self.engine) as conn:
+            conn.execute(
+                update(events)
+                .where(events.c.id == event_id)
+                .values(status=status, note=note, handled_at=utcnow().isoformat())
+            )
+
+
+def _event(row: dict[str, Any]) -> LoadEvent:
+    return LoadEvent.model_validate({**row, "payload": json.loads(row["payload"])})
+
+
+class SqlAuditLog:
+    """Durable `AuditSink`: one row per entry, written as it happens."""
+
+    def __init__(self, engine: Engine, tenant_id: str) -> None:
+        self.engine = engine
+        self.tenant_id = tenant_id
+
+    def record(self, event: str, **data: Any) -> None:
+        args = data.get("args") if isinstance(data.get("args"), dict) else {}
+        load_id = data.get("load_id") or (args or {}).get("load_id")
+        thread_id = data.get("thread_id")
+        if thread_id is None and isinstance(data.get("key"), str) and event.startswith("tool."):
+            thread_id = data["key"].rsplit(":", 1)[0]  # thread_id:tool_call_id
+        with write_transaction(self.engine) as conn:
+            conn.execute(
+                insert(audit_log).values(
+                    tenant_id=self.tenant_id,
+                    event=event,
+                    thread_id=thread_id,
+                    load_id=load_id,
+                    data=json.dumps(data, ensure_ascii=False, default=str),
+                    at=utcnow().isoformat(),
+                )
+            )
+        log.info("%s %s", event, data)
+
+    def entries(self, *, load_id: str | None = None) -> list[AuditEntry]:
+        query = select(audit_log).where(audit_log.c.tenant_id == self.tenant_id)
+        if load_id is not None:
+            query = query.where(audit_log.c.load_id == load_id)
+        with self.engine.connect() as conn:
+            rows = conn.execute(query.order_by(audit_log.c.id)).all()
+        return [
+            AuditEntry(event=r.event, at=datetime.fromisoformat(r.at), data=json.loads(r.data))
+            for r in rows
+        ]
+
+    def events(self, event: str) -> list[AuditEntry]:
+        return [e for e in self.entries() if e.event == event]
 
 
 class SqlIdempotencyStore:
     """Durable `IdempotencyStore`. Synchronous on purpose: called from tool middleware,
     one indexed read or insert per external action."""
 
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, tenant_id: str = "") -> None:
         self.engine = engine
+        self.tenant_id = tenant_id
+
+    def begin(self, key: str, *, action: str, load_id: str | None = None) -> Claim:
+        now = utcnow().isoformat()
+        stmt = (
+            _insert_for(self.engine)(outbox)
+            .values(
+                key=key,
+                tenant_id=self.tenant_id,
+                action=action,
+                load_id=load_id,
+                status="pending",
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(index_elements=["key"])
+            .returning(outbox.c.key)
+        )
+        where = outbox.c.key == key
+        with write_transaction(self.engine) as conn:
+            if conn.execute(stmt).first() is not None:
+                # done before the outbox existed?
+                legacy = conn.execute(
+                    select(idempotency.c.result).where(idempotency.c.key == key)
+                ).scalar_one_or_none()
+                if legacy is None:
+                    return Claim("new")
+                conn.execute(update(outbox).where(where).values(status="done", result=legacy))
+                return Claim("done", legacy)
+            row = conn.execute(select(outbox.c.status, outbox.c.result).where(where)).one()
+            if row.status == "done":
+                return Claim("done", row.result)
+            if row.status == "pending":  # started and never finished: the process stopped
+                conn.execute(update(outbox).where(where).values(status="in_doubt", updated_at=now))
+            return Claim("in_doubt")
+
+    def finish(self, key: str, result: str) -> None:
+        with write_transaction(self.engine) as conn:
+            conn.execute(
+                update(outbox)
+                .where(outbox.c.key == key)
+                .values(status="done", result=result, updated_at=utcnow().isoformat())
+            )
 
     def get(self, key: str) -> str | None:
         with self.engine.connect() as conn:

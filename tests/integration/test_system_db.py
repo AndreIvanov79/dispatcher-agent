@@ -1,4 +1,5 @@
-"""Technical database: message dedupe, idempotency, round-robin (SQLite and Postgres)."""
+"""Technical database: message dedupe, outbox, audit, events, round-robin (SQLite and
+Postgres)."""
 
 from __future__ import annotations
 
@@ -103,3 +104,60 @@ def test_counters_can_be_set_and_read(db: SystemDB, tenant: str) -> None:
     db.set_counter(tenant, "offset", 5)
     db.set_counter(tenant, "offset", 9)
     assert db.get_counter(tenant, "offset") == 9
+
+
+def test_outbox_runs_an_action_once_and_flags_one_cut_off(db: SystemDB, tenant: str) -> None:
+    store = db.idempotency_store(tenant)
+    sent, cut = f"{tenant}:t:call-1", f"{tenant}:t:call-2"
+    assert store.begin(sent, action="send_email", load_id="ld_1").state == "new"
+    store.finish(sent, "message 42")
+    again = store.begin(sent, action="send_email")
+    assert (again.state, again.result) == ("done", "message 42")
+
+    assert store.begin(cut, action="book_carrier", load_id="ld_1").state == "new"
+    # the process died before finish: never run again, and people are told once
+    assert store.begin(cut, action="book_carrier").state == "in_doubt"
+    assert store.begin(cut, action="book_carrier").state == "in_doubt"
+    flagged = db.unannounced_in_doubt(tenant)
+    assert [(e.action, e.load_id) for e in flagged] == [("book_carrier", "ld_1")]
+    db.mark_announced([e.key for e in flagged])
+    assert db.unannounced_in_doubt(tenant) == []
+
+
+def test_outbox_honours_results_recorded_before_it(db: SystemDB, tenant: str) -> None:
+    legacy = db.idempotency_store(tenant)
+    legacy.put(f"{tenant}:old:call", '{"content": "posted"}')
+    claim = legacy.begin(f"{tenant}:old:call", action="post_load")
+    assert (claim.state, claim.result) == ("done", '{"content": "posted"}')
+
+
+def test_audit_log_is_durable_and_finds_the_load(db: SystemDB, tenant: str) -> None:
+    audit = db.audit_log(tenant)
+    audit.record("tool.executed", tool="post_load", key="acme:load:ld_7:call_1",
+                 args={"load_id": "ld_7", "rate": 700})  # fmt: skip
+    audit.record("action.executed", action="tender_reply", load_id="ld_7")
+    audit.record("policy.decision", tool="get_load", args={"load_id": "ld_8"})
+    again = SystemDB(engine=db.engine).audit_log(tenant)  # another process
+    assert [e.event for e in again.entries(load_id="ld_7")] == [
+        "tool.executed",
+        "action.executed",
+    ]
+    assert again.entries(load_id="ld_7")[0].data["args"]["rate"] == 700
+    assert [e.data["tool"] for e in again.events("policy.decision")] == ["get_load"]
+
+
+def test_events_queue_in_order_and_dedupe(db: SystemDB, tenant: str) -> None:
+    assert db.add_event(tenant, "ld_1", "offer", {"mc": "123456"}, dedupe_key="msg-1")
+    assert not db.add_event(tenant, "ld_1", "offer", {"mc": "123456"}, dedupe_key="msg-1")
+    assert db.add_event(tenant, "ld_2", "decide_again")
+    assert db.add_event(tenant, "ld_2", "decide_again")  # no key: no dedupe
+    pending = db.pending_events(tenant)
+    assert [(e.load_id, e.kind) for e in pending] == [
+        ("ld_1", "offer"),
+        ("ld_2", "decide_again"),
+        ("ld_2", "decide_again"),
+    ]
+    assert pending[0].payload == {"mc": "123456"}
+    db.finish_event(pending[0].id, "done")
+    db.finish_event(pending[1].id, "dropped", "not waiting")
+    assert [e.id for e in db.pending_events(tenant)] == [pending[2].id]

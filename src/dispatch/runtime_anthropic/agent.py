@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from dispatch.flows.base import Decision
 from dispatch.infra.audit import AuditSink
-from dispatch.infra.idempotency import IdempotencyStore
+from dispatch.infra.idempotency import IdempotencyStore, InDoubtError
 from dispatch.policies import Mode, PolicySet
 from dispatch.runtime_anthropic.client import (
     check_stop,
@@ -39,6 +39,7 @@ from dispatch.runtime_anthropic.client import (
     tool_params,
 )
 from dispatch.tools import Tool, ToolError
+from dispatch.tools.base import policy_view
 
 log = logging.getLogger(__name__)
 
@@ -165,7 +166,8 @@ class ClaudeAgent:
         except ToolError as exc:  # inputs stream eagerly, so they are validated here
             run.results[call_id] = _result(call_id, str(exc), error=True)
             return
-        decision = self.policies.decide(name, args, external=tool.external)
+        view = await policy_view(tool, args)
+        decision = self.policies.decide(name, view, external=tool.external)
         self.audit.record(
             "policy.decision",
             agent=self.name,
@@ -205,12 +207,23 @@ class ClaudeAgent:
         note: str | None = None,
     ) -> dict[str, Any]:
         key = f"{thread_id}:{call_id}" if tool.external else None
-        if key and (cached := self.idempotency.get(key)) is not None:
-            self.audit.record("tool.replayed", agent=self.name, tool=tool.name, key=key)
-            replayed: dict[str, Any] = json.loads(cached)
-            return replayed
+        if key:
+            claim = self.idempotency.begin(key, action=tool.name, load_id=args.get("load_id"))
+            if claim.state == "done":
+                self.audit.record("tool.replayed", agent=self.name, tool=tool.name, key=key)
+                replayed: dict[str, Any] = json.loads(claim.result or "{}")
+                return replayed
+            if claim.state == "in_doubt":
+                self.audit.record(
+                    "action.in_doubt", agent=self.name, tool=tool.name, key=key, args=args
+                )
+                text = f"{InDoubtError(tool.name)} Do not retry it; tell the dispatcher."
+                return _result(call_id, text, error=True)
         if run.tool_calls >= self.max_tool_calls:
-            return _result(call_id, "Tool call limit reached; finish now.", error=True)
+            limited = _result(call_id, "Tool call limit reached; finish now.", error=True)
+            if key:  # answered without running: a replay gives the same answer
+                self.idempotency.finish(key, json.dumps(limited))
+            return limited
         run.tool_calls += 1
         try:
             content, error = await tool.run(args), False
@@ -220,7 +233,7 @@ class ClaudeAgent:
             content = f"{note}\n\n{content}"
         result = _result(call_id, content, error=error)
         if key:
-            self.idempotency.put(key, json.dumps(result))
+            self.idempotency.finish(key, json.dumps(result))
             self.audit.record(
                 "tool.executed", agent=self.name, tool=tool.name, key=key, error=error, args=args
             )
@@ -267,7 +280,8 @@ class ClaudeAgent:
                 )
             else:
                 args = decision.args or {}
-                verdict = self.policies.decide(call.name, args, external=tool.external)
+                view = await policy_view(tool, args)
+                verdict = self.policies.decide(call.name, view, external=tool.external)
                 if verdict.mode is Mode.DENY:  # an edit cannot get around a deny rule
                     run.results[call_id] = _result(
                         call_id, self._blocked(call.name, verdict.reason), error=True

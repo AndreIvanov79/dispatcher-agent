@@ -158,3 +158,67 @@ async def test_replayed_tool_call_is_not_executed_twice() -> None:
         )
         await agent.ainvoke({"messages": [HumanMessage("make an offer")]}, CONFIG)
     assert len(SENT) == 1
+
+
+def _verdict(verdict: str) -> Any:
+    async def compute(args: Any) -> dict[str, Any]:
+        return {"vetting_verdict": verdict}  # e.g. read from the carrier's vetting record
+
+    return compute
+
+
+VETTED_ONLY = {
+    "actions": {
+        "send_offer": {
+            "mode": "approve",
+            "deny_if": [{"arg": "vetting_verdict", "op": "ne", "value": "pass"}],
+        }
+    }
+}
+
+
+def _computed_agent(verdict: str, audit: MemoryAuditLog) -> Any:
+    tools = [send_offer]
+    return create_agent(
+        model=ScriptedChatModel(script=_script(900)),
+        tools=tools,
+        middleware=policy_middleware(
+            PolicySet.model_validate(VETTED_ONLY),
+            tools,
+            audit=audit,
+            idempotency=MemoryIdempotencyStore(),
+            computers={"send_offer": _verdict(verdict)},
+        ),
+        checkpointer=InMemorySaver(),
+    )
+
+
+async def test_policy_sees_fields_the_tool_computes() -> None:
+    audit = MemoryAuditLog()
+    denied = _computed_agent("fail", audit)
+    result = await denied.ainvoke({"messages": [HumanMessage("make an offer")]}, CONFIG)
+    assert "__interrupt__" not in result  # denied before anyone is asked
+    assert "blocked by company policy" in result["messages"][-1].content
+    assert audit.events("policy.decision")[0].data["mode"] == "deny"
+
+    allowed = _computed_agent("pass", MemoryAuditLog())
+    assert (await _start(allowed))[0].value["name"] == "send_offer"
+    assert SENT == []
+
+
+async def test_call_cut_off_in_the_middle_is_not_repeated() -> None:
+    store = MemoryIdempotencyStore()
+    store.begin("t:call_1", action="send_offer")  # started, then the process died
+    audit = MemoryAuditLog()
+    tools = [send_offer]
+    policies = PolicySet.model_validate({"actions": {"send_offer": {"mode": "auto"}}})
+    agent = create_agent(
+        model=ScriptedChatModel(script=_script(400)),
+        tools=tools,
+        middleware=policy_middleware(policies, tools, audit=audit, idempotency=store),
+        checkpointer=InMemorySaver(),
+    )
+    result = await agent.ainvoke({"messages": [HumanMessage("make an offer")]}, CONFIG)
+    assert SENT == []
+    assert "may already have happened" in result["messages"][-1].content
+    assert [e.event for e in audit.events("action.in_doubt")] == ["action.in_doubt"]

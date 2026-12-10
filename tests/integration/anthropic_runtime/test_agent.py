@@ -360,3 +360,49 @@ async def test_refusal_marks_the_flow_run_failed() -> None:
         stored = await flow.status("r")
     assert outcome.status == "failed" and "bio" in (outcome.error or "")
     assert stored is not None and stored.status == "failed"
+
+
+async def test_policy_sees_fields_the_tool_computes() -> None:
+    async def verdict(args: Any) -> dict[str, Any]:
+        return {"vetting_verdict": "fail"}
+
+    tool = make_tool(
+        send_offer, capability=Capability.SEND_MESSAGE, external=True, policy_args=verdict
+    )
+    policies = {
+        "actions": {
+            "send_offer": {
+                "mode": "approve",
+                "deny_if": [{"arg": "vetting_verdict", "op": "ne", "value": "pass"}],
+            }
+        }
+    }
+    audit = MemoryAuditLog()
+    api = FakeAnthropicAPI(scenarios={"*": offer_scenario(900)})
+    run = await start(make_agent(api, policies=policies, tools=[tool], audit=audit))
+    assert run.status == "done"  # denied: nobody is asked
+    assert SENT == []
+    assert "blocked by company policy" in run.final_text
+    assert audit.events("policy.decision")[0].data["mode"] == "deny"
+
+
+async def test_call_cut_off_in_the_middle_is_not_repeated() -> None:
+    def respond(agent: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        if len(body["messages"]) > 1:
+            return None
+        call = {
+            "type": "tool_use",
+            "id": "toolu_cut",
+            "name": "send_offer",
+            "input": {"carrier": "M", "rate": 400},
+        }
+        return {"content": [call], "stop_reason": "tool_use"}
+
+    store = MemoryIdempotencyStore()
+    store.begin("t:toolu_cut", action="send_offer")  # started, then the process died
+    audit = MemoryAuditLog()
+    api = FakeAnthropicAPI(scenarios={"*": lambda turns: Reply(turns[-1].text)}, responder=respond)
+    run = await start(make_agent(api, idempotency=store, audit=audit))
+    assert SENT == []
+    assert "may already have happened" in run.final_text
+    assert len(audit.events("action.in_doubt")) == 1

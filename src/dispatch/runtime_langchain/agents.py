@@ -31,12 +31,15 @@ def build_tool_agent(
     idempotency: IdempotencyStore,
 ) -> Any:
     lc_tools = [to_langchain(t) for t in tools]
+    computers = {t.name: t.policy_args for t in tools if t.policy_args is not None}
     return create_agent(
         model=model,
         tools=lc_tools,
         system_prompt=load_prompt(spec.prompt, company=company),
         middleware=[
-            *policy_middleware(policies, lc_tools, audit=audit, idempotency=idempotency),
+            *policy_middleware(
+                policies, lc_tools, audit=audit, idempotency=idempotency, computers=computers
+            ),
             *guard_middleware(model_calls=spec.max_model_calls, tool_calls=spec.max_tool_calls),
         ],
         name=spec.name,

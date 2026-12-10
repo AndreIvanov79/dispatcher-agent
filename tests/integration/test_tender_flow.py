@@ -20,6 +20,7 @@ from dispatch.config import AgentRuntime, TenantConfig
 from dispatch.domain import LoadStatus
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.tender_graph import TenderFlow, open_flow
+from dispatch.infra.audit import MemoryAuditLog
 from dispatch.ports.base import Port
 from dispatch.registry import Providers, build_providers
 from dispatch.runtime_langchain.scripted import (
@@ -92,7 +93,9 @@ async def test_tender_is_accepted_and_posted_after_two_approvals(
 
         final = await flow.resume("t1", {second.approvals[0].id: APPROVE})
 
-    assert final.status == "finished"
+    # posted: the load's run now waits for carriers' offers
+    assert (final.status, final.waiting_for) == ("waiting", ["offer"])
+    assert final.thread_id == f"{config.tenant_id}:load:{load_id}"
     assert final.values["tender_decision"] == "accepted"
     load = await flow.providers.storage.get(load_id)
     assert load.status is LoadStatus.POSTED
@@ -141,7 +144,8 @@ async def test_rejected_tender_acceptance_stops_the_flow(
         first = await flow.start("t2", tender_email())
         reject = Decision(type="reject", message="customer on credit hold")
         final = await flow.resume("t2", {first.approvals[0].id: reject})
-    assert final.status == "finished"
+    # nothing was sent; the load waits until a dispatcher asks to decide again
+    assert (final.status, final.waiting_for) == ("waiting", ["decide_again"])
     assert final.values["tender_decision"] == "undecided"
     assert "credit hold" in final.values["desk_summary"]
     assert "posting_summary" not in final.values
@@ -188,7 +192,7 @@ async def test_bad_resume_requests_change_nothing(
         assert still is not None
         assert [a.id for a in still.approvals] == [first.approvals[0].id]
         final = await approve_all(flow, still)
-        assert final.status == "finished"
+        assert final.status == "waiting"
         with pytest.raises(ValueError, match="no pending approval"):
             await flow.resume("t-bad", {first.approvals[0].id: APPROVE})
 
@@ -245,8 +249,84 @@ async def test_runtimes_can_be_mixed_per_agent() -> None:
             "shipper_desk": "anthropic",
             "loadboard": "anthropic",
         }
-        outcome = await approve_all(flow, await flow.start("mixed", tender_email()))
-    assert outcome.values["extraction_source"] == "llm"
+        first = await flow.start("mixed", tender_email())
+        outcome = await approve_all(flow, first)  # on the load's thread from here
+    assert first.values["extraction_source"] == "llm"
     assert outcome.values["tender_decision"] == "accepted"
     assert api.requests_for("extraction") == []  # extraction ran on the langchain runtime
     assert api.requests_for("shipper_desk") and api.requests_for("loadboard")
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+async def test_decide_again_brings_the_tender_back(
+    runtime: AgentRuntime, config: TenantConfig
+) -> None:
+    async with session(runtime, config) as flow:
+        first = await flow.start("t-again", tender_email())
+        load_id = first.values["load_id"]
+        waiting = await flow.resume("t-again", {first.approvals[0].id: Decision(type="reject")})
+        assert waiting.waiting_for == ["decide_again"]
+        assert await flow.deliver(load_id, "offer") is None  # not what it waits for
+
+        again = await flow.deliver(load_id, "decide_again", {"by": "Dispatcher A"})
+        assert again is not None
+        assert [a.action for a in again.approvals] == ["accept_tender"]
+        assert again.approvals[0].id != first.approvals[0].id  # a new decision
+        final = await approve_all(flow, again)
+
+    assert (final.status, final.waiting_for) == ("waiting", ["offer"])
+    assert final.values["last_event"]["kind"] == "decide_again"
+    assert (await flow.providers.storage.get(load_id)).status is LoadStatus.POSTED
+    assert len(flow.providers.all(Port.MAIL)[0].outbox) == 1  # one answer to the shipper
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+async def test_every_external_action_is_audited(
+    runtime: AgentRuntime, config: TenantConfig
+) -> None:
+    async with session(runtime, config) as flow:
+        final = await approve_all(flow, await flow.start("t-audit", tender_email()))
+        audit = flow.audit
+        assert isinstance(audit, MemoryAuditLog)
+        events = [(e.event, e.data.get("tool") or e.data.get("action")) for e in audit.entries]
+    load_id = final.values["load_id"]
+    for expected in [
+        ("approval.decision", "accept_tender"),
+        ("tool.executed", "accept_tender"),
+        ("action.executed", "tender_reply"),
+        ("approval.decision", "post_load"),
+        ("tool.executed", "post_load"),
+    ]:
+        assert expected in events, expected
+    replies = [e for e in audit.entries if e.data.get("action") == "tender_reply"]
+    assert replies[0].data["load_id"] == load_id
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+async def test_reply_cut_off_in_the_middle_is_not_sent_twice(
+    runtime: AgentRuntime, config: TenantConfig
+) -> None:
+    providers = build_providers(config)
+    mailbox = providers.all(Port.MAIL)[0]
+    real_send = mailbox.send
+    calls = 0
+
+    async def send_then_die(mail: Any) -> str:
+        nonlocal calls
+        calls += 1
+        await real_send(mail)  # the email left...
+        raise RuntimeError("process killed")  # ...and the process died before recording it
+
+    mailbox.send = send_then_die
+    async with session(runtime, config, providers=providers) as flow:
+        first = await flow.start("t-cut", tender_email())
+        with pytest.raises(RuntimeError, match="process killed"):
+            await flow.resume("t-cut", {first.approvals[0].id: APPROVE})
+        mailbox.send = real_send
+        # the next pass continues it (a person may be asked again: approving is safe)
+        retried = await approve_all(flow, await flow.process("t-cut", tender_email()))
+
+    assert calls == 1 and len(mailbox.outbox) == 1  # never sent a second time
+    assert isinstance(flow.audit, MemoryAuditLog) and flow.audit.events("action.in_doubt")
+    assert retried.values["tender_decision"] == "accepted"  # the load did move on
+    assert (await providers.storage.get(retried.values["load_id"])).status is LoadStatus.POSTED

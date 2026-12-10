@@ -29,7 +29,7 @@ async def _run_tender(api: FakeAnthropicAPI, **config: Any) -> None:
         while outcome.status == "paused":
             approvals = {a.id: Decision(type="approve") for a in outcome.approvals}
             outcome = await flow.resume("w", approvals)
-    assert outcome.status == "finished"
+    assert outcome.status == "waiting"  # posted: waiting for offers
 
 
 async def test_request_shape_for_claude_opus_5_5() -> None:

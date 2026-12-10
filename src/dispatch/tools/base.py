@@ -6,6 +6,10 @@ anthropic runtime sends their JSON schema to the Messages API and runs them itse
 
 Argument descriptions live in the signature (`Annotated[str, Field(description=...)]`),
 the tool description in the docstring.
+
+A tool may compute fields for its approval policy (`policy_args`): facts the model
+must not supply, such as the vetting verdict of the carrier being booked. Policies
+see the call's arguments plus these fields (`policy_view`).
 """
 
 from __future__ import annotations
@@ -18,9 +22,11 @@ from typing import Any, get_type_hints
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from dispatch.domain import InvalidTransitionError
+from dispatch.infra.idempotency import InDoubtError
 from dispatch.ports.base import Capability, PortError
 
 ToolFn = Callable[..., Awaitable[str]]
+PolicyArgsFn = Callable[[Mapping[str, Any]], Awaitable[dict[str, Any]]]
 
 
 class ToolError(Exception):
@@ -35,6 +41,7 @@ class Tool:
     fn: ToolFn
     capability: Capability
     external: bool  # side effects outside our system → governed by approval policies
+    policy_args: PolicyArgsFn | None = None
 
     def input_schema(self) -> dict[str, Any]:
         return self.args_model.model_json_schema()
@@ -54,8 +61,17 @@ class Tool:
         kwargs = {name: getattr(parsed, name) for name in type(parsed).model_fields}
         try:
             return await self.fn(**kwargs)
+        except InDoubtError as exc:
+            raise ToolError(f"{exc} Do not retry it; tell the dispatcher.") from exc
         except (PortError, InvalidTransitionError, ValueError) as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+
+async def policy_view(tool: Tool, args: Mapping[str, Any]) -> dict[str, Any]:
+    """What the policy sees: the arguments plus the fields the tool computes."""
+    if tool.policy_args is None:
+        return dict(args)
+    return {**args, **await tool.policy_args(args)}
 
 
 def args_model_for(fn: ToolFn, name: str) -> type[BaseModel]:
@@ -72,7 +88,13 @@ def args_model_for(fn: ToolFn, name: str) -> type[BaseModel]:
     return model
 
 
-def make_tool(fn: ToolFn, *, capability: Capability, external: bool) -> Tool:
+def make_tool(
+    fn: ToolFn,
+    *,
+    capability: Capability,
+    external: bool,
+    policy_args: PolicyArgsFn | None = None,
+) -> Tool:
     name = fn.__name__
     return Tool(
         name=name,
@@ -81,4 +103,5 @@ def make_tool(fn: ToolFn, *, capability: Capability, external: bool) -> Tool:
         fn=fn,
         capability=capability,
         external=external,
+        policy_args=policy_args,
     )

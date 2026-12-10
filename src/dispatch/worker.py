@@ -4,10 +4,16 @@
     dispatch-spike worker --once     # one mail pass, then exit (cron, debugging)
 
 Each email is claimed in the technical database (by Message-ID, across workers and
-restarts) and runs on its own graph thread. A run that crashed continues from the
-failed step on the next pass; after `max_attempts` the email is set aside and people
-are told. A button press decides an approval once, resumes the run, and the next
-approval, if any, arrives as a new card.
+restarts) and runs on its own graph thread; an email that brings a tender hands over
+to its load's own run. A run that crashed continues from the failed step on the next
+pass; after `max_attempts` the email is set aside and people are told. A button press
+decides an approval once, resumes the run, and the next approval, if any, arrives as
+a new card.
+
+A load's run that waits for something (an offer, a "decide again") gets it from the
+`events` queue: the events loop hands each event over when the run waits for its
+kind, and keeps it until then. External actions cut off in the middle ("in doubt",
+see the outbox) are announced once; nothing repeats them by itself.
 
 Which mail is read comes from the tenant's `inbox` section: the whole inbox by
 default (or one label), and either only mail that arrives after the first start
@@ -35,9 +41,10 @@ from dispatch.config import InboxSettings, TenantConfig
 from dispatch.domain import Load
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices, mail_thread_id
+from dispatch.flows.lifecycle_graph import load_thread_id
 from dispatch.flows.tender_graph import TenderFlow, open_flow
 from dispatch.infra.document_store import LocalDocumentStore
-from dispatch.infra.system_db import InboundRecord, MessageStatus, SystemDB
+from dispatch.infra.system_db import InboundRecord, LoadEvent, MessageStatus, SystemDB
 from dispatch.intake import MailCategory
 from dispatch.notify import DECIDED, Notifier, RecordingNotifier, TelegramNotifier, decided_card
 from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
@@ -82,6 +89,7 @@ class Worker:
         long_poll: int = 25,
         auth_retry_seconds: float = 300.0,
         inbox: InboxSettings | None = None,
+        event_seconds: float = 5.0,
     ) -> None:
         self.config = config
         self.tenant = config.tenant_id
@@ -97,6 +105,7 @@ class Worker:
         self.auth_retry_seconds = auth_retry_seconds
         self.mail_refused = False
         self.inbox = inbox or config.inbox
+        self.event_seconds = event_seconds
         self._next_check = 0.0  # monotonic time of the next check (scan: recent)
 
     # --- loops -----------------------------------------------------------------------
@@ -104,6 +113,7 @@ class Worker:
     async def run(self) -> None:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._mail_loop())
+            tasks.create_task(self._events_loop())
             if self.bot is not None:
                 tasks.create_task(self._telegram_loop())
 
@@ -142,6 +152,14 @@ class Worker:
             await self.notifier.notice(text)
         except Exception:  # Telegram may be the thing that is down
             log.exception("could not send the notice: %s", text)
+
+    async def _events_loop(self) -> None:
+        while True:
+            try:
+                await self.events_pass()
+            except Exception:
+                log.exception("events pass failed; retrying in %s s", self.event_seconds)
+            await asyncio.sleep(self.event_seconds)
 
     async def _telegram_loop(self) -> None:
         while True:
@@ -276,8 +294,59 @@ class Worker:
                 await self.notifier.approval(outcome.thread_id, approval, load)
         elif outcome.status == "failed":
             await self.notifier.notice(f"⚠️ The run stopped: {outcome.error}", load)
-        elif resumed and load is not None:
+        elif resumed and load is not None:  # finished, or waiting for the next event
             await self.notifier.notice(summary(load, outcome.values), load)
+
+    # --- events ----------------------------------------------------------------------
+
+    async def events_pass(self) -> int:
+        """Hand queued events to the loads' runs; returns how many were delivered."""
+        delivered = 0
+        for event in await asyncio.to_thread(self.db.pending_events, self.tenant):
+            try:
+                if await self.handle_event(event):
+                    delivered += 1
+            except Exception as exc:
+                log.exception("event %s (%s) failed", event.id, event.kind)
+                await asyncio.to_thread(
+                    self.db.finish_event, event.id, "dropped", f"failed: {exc}"[:1000]
+                )
+                load = await self._load(event.load_id)
+                await self._tell_about(f"⚠️ Could not hand “{event.kind}” to the load: {exc}", load)
+        await self.announce_in_doubt()
+        return delivered
+
+    async def handle_event(self, event: LoadEvent) -> bool:
+        outcome = await self.flow.deliver(event.load_id, event.kind, event.payload)
+        if outcome is None:
+            current = await self.flow.status(load_thread_id(self.tenant, event.load_id))
+            if current is None or current.status == "finished":
+                note = "the load's run is not waiting any more"
+                await asyncio.to_thread(self.db.finish_event, event.id, "dropped", note)
+            return False  # otherwise kept: the run gets it once it waits for this kind
+        await asyncio.to_thread(self.db.finish_event, event.id, "done")
+        await self.after_run(outcome, resumed=True)
+        return True
+
+    async def announce_in_doubt(self) -> int:
+        """Tell people once about external actions cut off in the middle."""
+        entries = await asyncio.to_thread(self.db.unannounced_in_doubt, self.tenant)
+        for entry in entries:
+            load = await self._load(entry.load_id)
+            await self._tell_about(
+                f"⚠️ “{entry.action}” started at {entry.created_at:%m/%d %H:%M} UTC and the "
+                "system stopped before it finished. It may or may not have happened, and it "
+                "was not repeated: please check it by hand.",
+                load,
+            )
+        await asyncio.to_thread(self.db.mark_announced, [e.key for e in entries])
+        return len(entries)
+
+    async def _tell_about(self, text: str, load: Load | None) -> None:
+        try:
+            await self.notifier.notice(text, load)
+        except Exception:
+            log.exception("could not send the notice: %s", text)
 
     async def _load(self, load_id: str | None) -> Load | None:
         if not load_id:
@@ -399,7 +468,8 @@ async def open_worker(
         state_url=settings.checkpointer_url,
         offline=offline,
         providers=providers,
-        idempotency=db.idempotency_store(),
+        audit=db.audit_log(config.tenant_id),
+        idempotency=db.idempotency_store(config.tenant_id),
         services=services,
     ) as flow:
         yield Worker(

@@ -12,15 +12,16 @@ from typing import Annotated
 from pydantic import Field
 
 from dispatch.config import TenantConfig
-from dispatch.domain import EquipmentType, Load, LoadStatus, transition
-from dispatch.ports.base import Capability
+from dispatch.domain import EquipmentType, Load, LoadPosting, LoadStatus, transition
+from dispatch.infra.idempotency import Outbox
+from dispatch.ports.base import Capability, ConflictError
 from dispatch.ports.base import Port as P
 from dispatch.ports.loadboard import PostingRequest, SearchCriteria
 from dispatch.ports.mail import OutgoingMail
 from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
 from dispatch.registry import Providers
-from dispatch.tools.base import Tool, ToolFn, make_tool
+from dispatch.tools.base import PolicyArgsFn, Tool, ToolFn, make_tool
 from dispatch.tools.replies import accept_text, decline_text
 from dispatch.tools.summaries import load_summary, to_json
 
@@ -30,14 +31,27 @@ LoadId = Annotated[str, Field(description="Load id, e.g. ld_0123abcd")]
 
 
 @dataclass(frozen=True)
+class ToolEnv:
+    """What tools are built over: providers, the tenant config and the outbox for
+    the external actions a tool takes besides its own call."""
+
+    providers: Providers
+    config: TenantConfig
+    outbox: Outbox
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     capability: Capability
     external: bool
-    make: Callable[[Providers, TenantConfig], ToolFn]
+    make: Callable[[ToolEnv], ToolFn]
+    policy_args: Callable[[ToolEnv], PolicyArgsFn] | None = None
 
 
-def _make_get_load(providers: Providers, _: TenantConfig) -> ToolFn:
+def _make_get_load(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
     async def get_load(load_id: LoadId) -> str:
         """Return a summary of a load: status, lane, stops with appointment times,
         equipment, rates, references, tender response deadline and postings."""
@@ -46,7 +60,9 @@ def _make_get_load(providers: Providers, _: TenantConfig) -> ToolFn:
     return get_load
 
 
-def _make_get_market_rate(providers: Providers, _: TenantConfig) -> ToolFn:
+def _make_get_market_rate(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
     async def get_market_rate(load_id: LoadId) -> str:
         """Look up the current market rate for the load's lane and equipment:
         rate per mile, low/average/high totals in USD, and miles."""
@@ -79,7 +95,9 @@ async def _reply_to_tender(
     return "no reply channel configured; tell the dispatcher to answer the shipper manually"
 
 
-def _make_accept_tender(providers: Providers, config: TenantConfig) -> ToolFn:
+def _make_accept_tender(env: ToolEnv) -> ToolFn:
+    providers, config = env.providers, env.config
+
     async def accept_tender(
         load_id: LoadId,
         note: Annotated[
@@ -89,17 +107,26 @@ def _make_accept_tender(providers: Providers, config: TenantConfig) -> ToolFn:
         """Accept the shipper's load tender. Only valid for loads in status 'priced'.
         Marks the load as tender_accepted and replies to the shipper (EDI 990 or email)."""
         load = await providers.storage.get(load_id)
-        stored = await providers.storage.upsert(
-            transition(load, LoadStatus.TENDER_ACCEPTED), expected_version=load.version
-        )
+        stored = load
+        if load.status is not LoadStatus.TENDER_ACCEPTED:  # a retry after a failed reply
+            stored = await providers.storage.upsert(
+                transition(load, LoadStatus.TENDER_ACCEPTED), expected_version=load.version
+            )
         text = accept_text(load, note)
-        reply = await _reply_to_tender(providers, config, stored, accept=True, text=text)
+        reply = await env.outbox.once(
+            env.outbox.key(load_id, "tender_reply"),
+            "tender_reply",
+            lambda: _reply_to_tender(providers, config, stored, accept=True, text=text),
+            load_id=load_id,
+        )
         return to_json({"load_id": load_id, "status": stored.status.value, "reply": reply})
 
     return accept_tender
 
 
-def _make_decline_tender(providers: Providers, config: TenantConfig) -> ToolFn:
+def _make_decline_tender(env: ToolEnv) -> ToolFn:
+    providers, config = env.providers, env.config
+
     async def decline_tender(
         load_id: LoadId,
         reason: Annotated[str, Field(description="Short reason given to the shipper")],
@@ -107,17 +134,26 @@ def _make_decline_tender(providers: Providers, config: TenantConfig) -> ToolFn:
         """Decline the shipper's load tender with a short reason. Only valid for loads
         in status 'priced'. Marks the load as tender_declined and replies to the shipper."""
         load = await providers.storage.get(load_id)
-        stored = await providers.storage.upsert(
-            transition(load, LoadStatus.TENDER_DECLINED), expected_version=load.version
-        )
+        stored = load
+        if load.status is not LoadStatus.TENDER_DECLINED:  # a retry after a failed reply
+            stored = await providers.storage.upsert(
+                transition(load, LoadStatus.TENDER_DECLINED), expected_version=load.version
+            )
         text = decline_text(load, reason)
-        reply = await _reply_to_tender(providers, config, stored, accept=False, text=text)
+        reply = await env.outbox.once(
+            env.outbox.key(load_id, "tender_reply"),
+            "tender_reply",
+            lambda: _reply_to_tender(providers, config, stored, accept=False, text=text),
+            load_id=load_id,
+        )
         return to_json({"load_id": load_id, "status": stored.status.value, "reply": reply})
 
     return decline_tender
 
 
-def _make_post_load(providers: Providers, config: TenantConfig) -> ToolFn:
+def _make_post_load(env: ToolEnv) -> ToolFn:
+    providers, config = env.providers, env.config
+
     async def post_load(
         load_id: LoadId,
         rate: Annotated[float, Field(description="All-in rate in USD offered to carriers")],
@@ -148,10 +184,10 @@ def _make_post_load(providers: Providers, config: TenantConfig) -> ToolFn:
             comments=comments,
         )
         boards = providers.with_capability(P.LOADBOARD, Capability.POST_LOAD)
-        updated = load if load.status is LoadStatus.POSTED else transition(load, LoadStatus.POSTED)
+        if load.status is not LoadStatus.POSTED:
+            transition(load, LoadStatus.POSTED)  # check before posting anywhere
         postings = [await board.post_load(request) for board in boards]
-        updated = updated.model_copy(update={"postings": [*load.postings, *postings]})
-        await providers.storage.upsert(updated, expected_version=load.version)
+        updated = await _record_postings(providers, load_id, postings)
         return to_json(
             {
                 "load_id": load_id,
@@ -163,7 +199,27 @@ def _make_post_load(providers: Providers, config: TenantConfig) -> ToolFn:
     return post_load
 
 
-def _make_search_loads(providers: Providers, _: TenantConfig) -> ToolFn:
+async def _record_postings(providers: Providers, load_id: str, postings: list[LoadPosting]) -> Load:
+    """Save postings that are live on the boards: a concurrent change to the load
+    (a version conflict) must not lose them, so re-read and apply again."""
+    for _ in range(5):
+        current = await providers.storage.get(load_id)
+        updated = (
+            current
+            if current.status is LoadStatus.POSTED
+            else transition(current, LoadStatus.POSTED)
+        )
+        updated = updated.model_copy(update={"postings": [*current.postings, *postings]})
+        try:
+            return await providers.storage.upsert(updated, expected_version=current.version)
+        except ConflictError:
+            continue
+    raise ConflictError(f"load {load_id} kept changing; postings {postings} were not saved")
+
+
+def _make_search_loads(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
     async def search_loads(
         origin_state: Annotated[str, Field(description="Two-letter state code")],
         equipment: EquipmentType,
@@ -187,7 +243,9 @@ def _make_search_loads(providers: Providers, _: TenantConfig) -> ToolFn:
     return search_loads
 
 
-def _make_vet_carrier(providers: Providers, _: TenantConfig) -> ToolFn:
+def _make_vet_carrier(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
     async def vet_carrier(mc_number: Annotated[str, Field(description="Carrier MC number")]) -> str:
         """Vet a carrier by MC number: operating authority, insurance, safety and fraud
         signals. Returns a verdict (pass, warn or fail) with reasons."""
@@ -197,7 +255,9 @@ def _make_vet_carrier(providers: Providers, _: TenantConfig) -> ToolFn:
     return vet_carrier
 
 
-def _make_send_message(providers: Providers, _: TenantConfig) -> ToolFn:
+def _make_send_message(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
     async def send_message(
         channel: Annotated[str, Field(description="'telegram', 'sms' or 'whatsapp'")],
         address: Annotated[str, Field(description="Chat id or phone number")],
@@ -231,8 +291,15 @@ def available_tool_names(providers: Providers) -> list[str]:
     return [name for name, spec in TOOL_SPECS.items() if spec.capability in caps]
 
 
-def build_tools(providers: Providers, config: TenantConfig, names: Iterable[str]) -> list[Tool]:
+def build_tools(
+    providers: Providers,
+    config: TenantConfig,
+    names: Iterable[str],
+    *,
+    outbox: Outbox | None = None,
+) -> list[Tool]:
     """Tools in the given order, skipping those no configured provider can serve."""
+    env = ToolEnv(providers, config, outbox or Outbox(tenant_id=config.tenant_id))
     caps = providers.capabilities()
     tools: list[Tool] = []
     for name in names:
@@ -240,6 +307,12 @@ def build_tools(providers: Providers, config: TenantConfig, names: Iterable[str]
         if spec.capability not in caps:
             log.info("tool %s skipped: no provider offers %s", name, spec.capability)
             continue
-        fn = spec.make(providers, config)
-        tools.append(make_tool(fn, capability=spec.capability, external=spec.external))
+        tools.append(
+            make_tool(
+                spec.make(env),
+                capability=spec.capability,
+                external=spec.external,
+                policy_args=spec.policy_args(env) if spec.policy_args else None,
+            )
+        )
     return tools

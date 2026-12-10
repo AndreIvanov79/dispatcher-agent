@@ -2,13 +2,16 @@
 
 Stack built by `policy_middleware()` (outermost first):
 
+0. `PolicyArgsMiddleware`: adds the fields a tool computes for its policy (e.g. the
+   vetting verdict of the carrier being booked) to what the policy sees.
 1. `HumanInTheLoopMiddleware` (LangChain built-in, per_call mode): pauses with
    `interrupt()` when the policy says APPROVE. Using the built-in keeps the
    interrupt format compatible with LangGraph Studio / Agent Chat UI.
 2. `PolicyGuardMiddleware`: blocks DENY. It runs after the human review, so it
    also checks arguments a reviewer edited.
-3. `IdempotencyMiddleware`: replays the recorded result of an external action
-   that already ran for this thread and tool call.
+3. `IdempotencyMiddleware`: the outbox. An external action that already ran for
+   this thread and tool call returns its recorded result; one that started and
+   never finished is not repeated (in doubt).
 """
 
 from __future__ import annotations
@@ -31,29 +34,72 @@ from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
 from dispatch.infra.audit import AuditSink, MemoryAuditLog
-from dispatch.infra.idempotency import IdempotencyStore, MemoryIdempotencyStore
+from dispatch.infra.idempotency import IdempotencyStore, InDoubtError, MemoryIdempotencyStore
 from dispatch.policies.engine import Mode, PolicySet
+from dispatch.tools.base import PolicyArgsFn
 
 ToolResult = ToolMessage | Command[Any]
+PolicyViews = dict[str, dict[str, Any]]  # tool_call_id → arguments plus computed fields
 
 
 def external_tool_names(tools: Sequence[BaseTool]) -> set[str]:
     return {t.name for t in tools if (t.metadata or {}).get("external")}
 
 
+class PolicyArgsMiddleware(AgentMiddleware):
+    """Computes the policy fields of a tool call before the approval check reads them
+    (the check itself is synchronous, the computation reads the database)."""
+
+    def __init__(self, computers: dict[str, PolicyArgsFn], views: PolicyViews) -> None:
+        super().__init__()
+        self.computers = computers
+        self.views = views
+
+    def wrap_tool_call(
+        self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], ToolResult]
+    ) -> ToolResult:
+        return handler(request)  # agents run asynchronously; nothing to add here
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolResult]],
+    ) -> ToolResult:
+        call = request.tool_call
+        compute = self.computers.get(call["name"])
+        if compute is None:
+            return await handler(request)
+        call_id = call["id"] or ""
+        self.views[call_id] = {**call["args"], **await compute(call["args"])}
+        try:
+            return await handler(request)
+        finally:
+            self.views.pop(call_id, None)
+
+
 class PolicyGuardMiddleware(AgentMiddleware):
     """Deny tool calls that the policy forbids; record every decision."""
 
-    def __init__(self, policies: PolicySet, external: set[str], audit: AuditSink) -> None:
+    def __init__(
+        self,
+        policies: PolicySet,
+        external: set[str],
+        audit: AuditSink,
+        computers: dict[str, PolicyArgsFn] | None = None,
+    ) -> None:
         super().__init__()
         self.policies = policies
         self.external = external
         self.audit = audit
+        self.computers = computers or {}
 
-    def _check(self, request: ToolCallRequest) -> ToolMessage | None:
+    def _check(
+        self, request: ToolCallRequest, view: dict[str, Any] | None = None
+    ) -> ToolMessage | None:
         call = request.tool_call
         name = call["name"]
-        decision = self.policies.decide(name, call["args"], external=name in self.external)
+        args = view if view is not None else call["args"]
+        decision = self.policies.decide(name, args, external=name in self.external)
         self.audit.record(
             "policy.decision",
             tool=name,
@@ -84,7 +130,11 @@ class PolicyGuardMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolResult]],
     ) -> ToolResult:
-        return self._check(request) or await handler(request)
+        call = request.tool_call
+        view = None
+        if compute := self.computers.get(call["name"]):  # the args may have been edited
+            view = {**call["args"], **await compute(call["args"])}
+        return self._check(request, view) or await handler(request)
 
 
 class IdempotencyMiddleware(AgentMiddleware):
@@ -105,18 +155,28 @@ class IdempotencyMiddleware(AgentMiddleware):
         return f"{thread_id}:{request.tool_call['id']}"
 
     def _replay(self, request: ToolCallRequest, key: str | None) -> ToolMessage | None:
-        if key is None or request.tool_call["name"] not in self.external:
+        """None: run the call now. Otherwise what to answer instead of running it."""
+        call = request.tool_call
+        if key is None or call["name"] not in self.external:
             return None
-        cached = self.store.get(key)
-        if cached is None:
+        claim = self.store.begin(key, action=call["name"], load_id=call["args"].get("load_id"))
+        if claim.state == "new":
             return None
-        self.audit.record("tool.replayed", tool=request.tool_call["name"], key=key)
-        data = json.loads(cached)
+        if claim.state == "in_doubt":
+            self.audit.record("action.in_doubt", tool=call["name"], key=key, args=call["args"])
+            return ToolMessage(
+                content=f"{InDoubtError(call['name'])} Do not retry it; tell the dispatcher.",
+                tool_call_id=call["id"],
+                name=call["name"],
+                status="error",
+            )
+        self.audit.record("tool.replayed", tool=call["name"], key=key)
+        data = json.loads(claim.result or "{}")
         return ToolMessage(
-            content=data["content"],
-            tool_call_id=request.tool_call["id"],
-            name=request.tool_call["name"],
-            status=data["status"],
+            content=data.get("content", ""),
+            tool_call_id=call["id"],
+            name=call["name"],
+            status=data.get("status", "success"),
         )
 
     def _remember(self, request: ToolCallRequest, key: str | None, result: ToolResult) -> None:
@@ -124,7 +184,7 @@ class IdempotencyMiddleware(AgentMiddleware):
             return
         if isinstance(result, ToolMessage):
             payload = {"content": result.content, "status": result.status}
-            self.store.put(key, json.dumps(payload, default=str))
+            self.store.finish(key, json.dumps(payload, default=str))
             self.audit.record(
                 "tool.executed",
                 tool=request.tool_call["name"],
@@ -169,16 +229,21 @@ def policy_middleware(
     *,
     audit: AuditSink | None = None,
     idempotency: IdempotencyStore | None = None,
+    computers: dict[str, PolicyArgsFn] | None = None,
 ) -> list[AgentMiddleware]:
-    """Build the policy enforcement stack for one agent's tools."""
+    """Build the policy enforcement stack for one agent's tools. `computers`: tool name
+    → the fields it adds for its policy (`Tool.policy_args`)."""
     audit = audit or MemoryAuditLog()
+    computers = computers or {}
+    views: PolicyViews = {}
     external = external_tool_names(tools)
     interrupt_on: dict[str, bool | InterruptOnConfig] = {}
     for name in sorted(external):
         policy = policies.policy_for(name, external=True)
 
         def needs_approval(request: ToolCallRequest, _name: str = name) -> bool:
-            args = request.tool_call["args"]
+            call = request.tool_call
+            args = views.get(call["id"] or "", call["args"])
             return policies.decide(_name, args, external=True).mode is Mode.APPROVE
 
         interrupt_on[name] = InterruptOnConfig(
@@ -187,8 +252,9 @@ def policy_middleware(
             when=needs_approval,
         )
     return [
+        PolicyArgsMiddleware(computers, views),
         HumanInTheLoopMiddleware(interrupt_on=interrupt_on, interrupt_mode="per_call"),
-        PolicyGuardMiddleware(policies, external, audit),
+        PolicyGuardMiddleware(policies, external, audit, computers),
         IdempotencyMiddleware(idempotency or MemoryIdempotencyStore(), external, audit),
     ]
 

@@ -57,8 +57,8 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     )
     mailbox = MockMailbox(messages=[make_email(fixture_text("tender_starred_anon.txt"))])
     async with open_flow(
-        config, state_url="memory", offline=True,
-        idempotency=db.idempotency_store(), services=services,
+        config, state_url="memory", offline=True, audit=db.audit_log("test"),
+        idempotency=db.idempotency_store("test"), services=services,
     ) as flow:  # fmt: skip
         worker = Worker(config=config, flow=flow, mailbox=mailbox, db=db, notifier=notifier,
                         bot=bot, long_poll=0)  # fmt: skip
@@ -407,3 +407,37 @@ async def test_an_answered_load_is_left_as_agreed(world: World) -> None:
     notice = str(tg.sent("sendMessage")[-1]["text"])
     assert notice.startswith("♻️ New email about load 30100001 (tender accepted) differs: pickup")
     assert "The load was not changed" in notice
+
+
+async def test_a_rejected_tender_comes_back_when_asked_to_decide_again(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = cards_sent(tg)
+    tg.press(ANNA, dict(tg.buttons(desk))["❌ Reject"], desk)
+    await world.worker.poll_telegram_once()
+    load_id = world.db.get_message("test", "<tender-1@example>").load_id  # type: ignore[union-attr]
+    assert load_id
+
+    world.db.add_event("test", load_id, "post_again")  # not what it waits for: kept
+    world.db.add_event("test", load_id, "decide_again")
+    assert await world.worker.events_pass() == 1
+    desk_cards = [c for c in cards_sent(tg) if "Accept tender" in str(c["text"])]
+    assert len(desk_cards) == 2  # a new card for the new decision
+    assert [e.kind for e in world.db.pending_events("test")] == ["post_again"]
+
+
+async def test_an_action_cut_off_in_the_middle_is_announced_once(world: World) -> None:
+    store = world.db.idempotency_store("test")
+    store.begin("test:load:ld_x:tender_reply", action="tender_reply", load_id="ld_x")
+    store.begin("test:load:ld_x:tender_reply", action="tender_reply")  # retried: in doubt
+    await world.worker.events_pass()
+    await world.worker.events_pass()
+    notices = [m["text"] for m in world.telegram.sent("sendMessage") if "tender_reply" in m["text"]]
+    assert len(notices) == 1
+    assert "may or may not have happened" in notices[0]
+
+
+async def test_events_for_a_finished_run_are_dropped(world: World) -> None:
+    world.db.add_event("test", "ld_unknown", "offer", {"mc": "123456"})
+    assert await world.worker.events_pass() == 0
+    assert world.db.pending_events("test") == []
