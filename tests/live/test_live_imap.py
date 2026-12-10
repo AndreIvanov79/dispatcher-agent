@@ -58,18 +58,27 @@ def flags(uids: list[str], folder: str = "INBOX") -> dict[str, set[str]]:
 async def test_reads_the_last_week_without_changing_anything(box: ImapMailbox) -> None:
     since = datetime.now(UTC) - timedelta(days=7)
     refs = await box.list_refs(since=since, limit=50)
-    uids = [ref.split(":")[1] for ref in refs]
-    before = flags(uids)
+    before = flags([ref.split(":")[1] for ref in refs])
 
     messages = await box.list_unprocessed(limit=3, since=since)
     for message in messages:
         assert message.provider_ref and ":" in message.provider_ref  # UIDVALIDITY:UID
         assert message.message_id and message.received_at >= since - timedelta(days=1)
-    if refs:
-        fetched = await box.fetch(refs[-1])
+    # An unread email, downloaded on purpose: it must stay unread.
+    unread = [r for r in reversed(refs) if "\\Seen" not in before.get(r.split(":")[1], {"?"})]
+    if unread:
+        fetched = await box.fetch(unread[0])
         assert fetched is not None and fetched.message_id
 
-    assert flags(uids) == before  # read/unread and every other flag untouched
+    # Only the emails downloaded here: a person may read others meanwhile.
+    downloaded = sorted(
+        {ref.split(":")[1] for ref in [*(unread[:1]), *(m.provider_ref or "" for m in messages)]}
+        - {""}
+    )
+    after = flags(downloaded)
+    assert {uid: after[uid] for uid in downloaded} == {uid: before[uid] for uid in downloaded}
+    if not unread:
+        pytest.skip("listing works; no unread email in the last week to prove read marks stay")
 
 
 async def test_a_label_is_read_as_a_folder(box: ImapMailbox) -> None:

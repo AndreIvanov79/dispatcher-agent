@@ -85,6 +85,24 @@ def test_an_answered_load_keeps_what_was_agreed() -> None:
     assert repeat.load == accepted
 
 
+def test_an_answered_load_ignores_what_a_resend_only_adds() -> None:
+    # The same tender read once from a PDF template and once from a screenshot: the
+    # model names the company, words the notes its own way, takes a ref for a PO.
+    posted = load(status=LoadStatus.POSTED, customer_name=None, notes="Managed delivery")
+    resend = load(
+        customer_name="Example Brewing Co.",
+        notes="Stop 2: managed delivery appointments",
+        refs=LoadRefs(shipment_id="S-100", po_numbers=["PO1", "030100001"]),
+    )
+    repeat = merge_repeat(posted, resend)
+    assert (repeat.changes, repeat.updated, repeat.load) == ([], False, posted)
+
+
+def test_notes_never_count_as_a_change() -> None:
+    repeat = merge_repeat(load(notes="call ahead"), load(notes="Call ahead, please"))
+    assert (repeat.changes, repeat.updated) == ([], False)
+
+
 def test_a_held_load_counts_as_its_status_before_the_hold() -> None:
     assert can_change(load(status=LoadStatus.ON_HOLD, hold_from=LoadStatus.PARSED))
     assert not can_change(load(status=LoadStatus.ON_HOLD, hold_from=LoadStatus.BOOKED))
