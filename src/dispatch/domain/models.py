@@ -168,6 +168,7 @@ class Load(_Model):
     assigned_dispatcher: str | None = None
     source: SourceRef | None = None
     postings: list[LoadPosting] = Field(default_factory=list)
+    offers: list[Offer] = Field(default_factory=list)
     documents: list[DocumentRef] = Field(default_factory=list)
     low_confidence_fields: list[str] = Field(default_factory=list)
     notes: str | None = None
@@ -254,14 +255,31 @@ class LoadPosting(_Model):
 
 
 class Offer(_Model):
+    """A carrier's price to haul one of our loads."""
+
+    id: str = Field(default_factory=lambda: new_id("of"))
     load_id: str
     party_name: str
     mc_number: str | None = None
-    amount: Decimal
+    dot_number: str | None = None
+    amount: Decimal = Field(gt=0)
     channel: Literal["email", "telegram", "sms", "loadboard", "phone"]
+    contact_email: str | None = None
+    contact_phone: str | None = None
+    message_id: str | None = None  # the email it came in
+    entered_by: str | None = None  # the dispatcher who typed it in
+    notes: str | None = None  # the carrier's conditions, in a few words
     expires_at: AwareDatetime | None = None
     received_at: AwareDatetime = Field(default_factory=utcnow)
 
+    def carrier(self) -> str:
+        ids = [f"MC {self.mc_number}" if self.mc_number else "",
+               f"DOT {self.dot_number}" if self.dot_number else ""]  # fmt: skip
+        known = ", ".join(i for i in ids if i)
+        if known and self.party_name not in known:
+            return f"{self.party_name} ({known})"
+        return known or self.party_name
 
-# Load references LoadPosting, which is declared after it.
+
+# Load references LoadPosting and Offer, which are declared after it.
 Load.model_rebuild()

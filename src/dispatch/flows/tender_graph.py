@@ -4,8 +4,12 @@ the per-load graph (`lifecycle_graph.py`).
     intake ─(carries a load)→ extract → assign → documents → notify
            │                    → (brokered tender?) → handoff → END
            │                       ⇒ the load's own run starts on `tenant:load:<id>`
-           ├─(update, carrier)→ notice → END
+           ├─(carrier)→ offer ─(kept on a load)→ END  ⇒ an `offer` event for its run
+           │                  └─(no load, no price)→ notice → END
+           ├─(update)→ notice → END
            └─(other)→ END
+
+An answer to mail we sent about a load skips the intake model: it goes to `offer`.
 
 LangGraph owns the flow: state, checkpoints, and the pause while a dispatcher
 decides. Agent steps run on the runtime the tenant picked (`agent_steps.py`).
@@ -28,6 +32,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from dispatch import offers
 from dispatch.config import AgentRuntime, TenantConfig
 from dispatch.extraction import ExtractedLoad
 from dispatch.flows import inbound, tender
@@ -60,7 +65,7 @@ from dispatch.tools import Tool, build_tools
 
 __all__ = ["ModelFactory", "TenderFlow", "open_flow"]
 
-TENDER_AGENTS = ("intake", "extraction", "shipper_desk", "loadboard")
+TENDER_AGENTS = ("intake", "extraction", "offer_intake", "shipper_desk", "loadboard")
 VALUES = (
     "category",
     "intake_source",
@@ -71,6 +76,9 @@ VALUES = (
     "repeat_changes",
     "repeat_updated",
     "load_thread",
+    "offer_id",
+    "offer_source",
+    "offer_note",
 )
 # Errors that end a run as "failed" instead of crashing the caller.
 RUN_FAILURES = (
@@ -93,6 +101,9 @@ class TenderState(TypedDict, total=False):
     repeat_changes: list[str] | None  # set when the shipment was already stored
     repeat_updated: bool | None
     load_thread: str | None  # the load's own run took over
+    offer_id: str | None  # a carrier's offer kept on the load
+    offer_source: str | None  # how it was read: template | llm
+    offer_note: str | None  # why a carrier's email left no offer
 
 
 def _run_config(thread_id: str) -> Any:
@@ -182,6 +193,16 @@ class TenderFlow:
             claude_client=self._claude_client,
         )
 
+    def _offer_reader(self) -> offers.OfferReader:
+        return structured_call(
+            "offer_intake",
+            offers.OfferReading,
+            config=self.config,
+            runtime=self.runtimes["offer_intake"],
+            model_factory=self._model_factory,
+            claude_client=self._claude_client,
+        )
+
     def _extractor(self) -> tender.LlmExtractor:
         return structured_call(
             "extraction",
@@ -199,23 +220,44 @@ class TenderFlow:
         services = self.services
         llm_triage = self._triager()
         llm_extract = self._extractor()
+        read_offer = self._offer_reader()
 
         def email_of(state: TenderState) -> MailMessage:
             return MailMessage.model_validate(state["email"])
 
         async def intake(state: TenderState) -> TenderState:
-            values = await inbound.classify(email_of(state), llm_triage, ctx.ocr_source)
+            msg = email_of(state)
+            if load_id := await inbound.answered_load(ctx, services, msg):
+                return {"category": MailCategory.CARRIER_MESSAGE.value, "intake_source": "thread",
+                        "triage_reason": "an answer to our mail about the load",
+                        "load_id": load_id}  # fmt: skip
+            values = await inbound.classify(msg, llm_triage, ctx.ocr_source)
             return TenderState(**values)  # type: ignore[typeddict-item]
 
         def after_intake(state: TenderState) -> str:
             category = MailCategory(state.get("category") or "other")
             if category in LOAD_CATEGORIES:
                 return "extract"
+            if category is MailCategory.CARRIER_MESSAGE:
+                return "offer"
             return "notice" if category in inbound.NOTICE_CATEGORIES else END
 
+        async def offer(state: TenderState) -> TenderState:
+            values = await inbound.take_offer(
+                ctx, services, self.idempotency, email_of(state), read_offer, state.get("load_id")
+            )
+            return TenderState(**values)  # type: ignore[typeddict-item]
+
+        def after_offer(state: TenderState) -> str:
+            return "notice" if state.get("offer_note") else END
+
         async def notice(state: TenderState) -> TenderState:
-            category, reason = state.get("category") or "", state.get("triage_reason") or ""
-            await inbound.notice(ctx, services, self.idempotency, email_of(state), category, reason)
+            category = state.get("category") or ""
+            reason = "\n".join(
+                r for r in (state.get("triage_reason"), state.get("offer_note")) if r
+            )
+            await inbound.notice(ctx, services, self.idempotency, email_of(state), category,
+                                 reason, state.get("load_id"))  # fmt: skip
             return {}
 
         async def extract(state: TenderState) -> TenderState:
@@ -259,10 +301,12 @@ class TenderFlow:
         graph = StateGraph(TenderState)
         for name, node in (("intake", intake), ("notice", notice), ("extract", extract),
                            ("assign", assign), ("documents", documents), ("notify", notify),
-                           ("handoff", handoff), ("repeat", repeat)):  # fmt: skip
+                           ("handoff", handoff), ("repeat", repeat),
+                           ("offer", offer)):  # fmt: skip
             graph.add_node(name, node)
         graph.add_edge(START, "intake")
-        graph.add_conditional_edges("intake", after_intake, ["extract", "notice", END])
+        graph.add_conditional_edges("intake", after_intake, ["extract", "offer", "notice", END])
+        graph.add_conditional_edges("offer", after_offer, ["notice", END])
         graph.add_edge("notice", END)
         graph.add_conditional_edges("extract", after_extract_step, ["assign", "repeat"])
         graph.add_edge("repeat", END)

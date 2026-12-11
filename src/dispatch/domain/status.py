@@ -50,6 +50,9 @@ BOOKED_OR_LATER: frozenset[LoadStatus] = frozenset(
      S.POD_RECEIVED, S.INVOICED, S.PAID}
 )  # fmt: skip
 
+# posted, and maybe carriers' offers on it already: posting more keeps the status
+ON_THE_BOARDS: frozenset[LoadStatus] = frozenset({S.POSTED, S.OFFERS})
+
 _TAIL: dict[LoadStatus, set[LoadStatus]] = {
     S.BOOKED: {S.DISPATCHED},
     # Tracking providers do not always report every intermediate milestone.

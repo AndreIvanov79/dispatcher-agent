@@ -33,6 +33,8 @@ class MailMessage(BaseModel):
     body_html: str | None = None
     received_at: AwareDatetime
     attachments: list[Attachment] = Field(default_factory=list)
+    in_reply_to: str | None = None  # the Message-ID this one answers
+    references: list[str] = Field(default_factory=list)  # Message-IDs of the thread
 
 
 class OutgoingMail(BaseModel):
@@ -42,6 +44,11 @@ class OutgoingMail(BaseModel):
     body_text: str
     in_reply_to: str | None = None  # RFC Message-ID of the message answered
     thread_id: str | None = None  # the provider's thread, to keep a reply in it
+    message_id: str | None = Field(
+        default=None,
+        description="RFC Message-ID to send with: a stable one makes a resend recognizable "
+        "and links the answers to it; default: a new one",
+    )
     attachments: list[Attachment] = Field(default_factory=list)
 
 

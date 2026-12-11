@@ -16,6 +16,7 @@ from dispatch.config import InboxSettings
 from dispatch.domain import Load, LoadStatus, Stop, TimeWindow
 from dispatch.flows.base import RunOutcome
 from dispatch.flows.inbound import InboundServices
+from dispatch.flows.lifecycle_graph import load_thread_id
 from dispatch.flows.tender_graph import open_flow
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.system_db import SystemDB, approval_cards
@@ -23,7 +24,7 @@ from dispatch.notify import TelegramNotifier
 from dispatch.ports.base import AuthenticationError, Port, PortError
 from dispatch.ports.mail import MailMessage
 from dispatch.ports.storage import LoadQuery
-from dispatch.worker import START_COUNTER, Worker
+from dispatch.worker import OFFSET_COUNTER, START_COUNTER, Worker
 from tests.conftest import fixture_text, make_config, make_email
 from tests.telegram_fake import TOKEN, FakeTelegram
 
@@ -54,6 +55,8 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
         notifier=notifier,
         document_store=LocalDocumentStore(tmp_path / "docs"),
         rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
+        mail_links=db,
+        events=db,
     )
     mailbox = MockMailbox(messages=[make_email(fixture_text("tender_starred_anon.txt"))])
     async with open_flow(
@@ -592,3 +595,85 @@ async def test_long_stale_postings_are_cleaned_up_quietly(world: World) -> None:
     assert len(world.telegram.sent("sendMessage")) == sent
     (stored,) = await loads_of(world)
     assert [p.status for p in stored.postings] == ["expired"]
+
+
+# --- carriers' offers ------------------------------------------------------------------
+
+
+async def open_for_offers(world: World) -> Load:
+    """Posted, with its pickup two days ahead (the fixture's is long past)."""
+    load = await posted_load(world)
+    return await change(world, load, stops=with_pickup(load, datetime.now(UTC) + timedelta(days=2)))
+
+
+def texts_to(world: World, chat: str) -> list[str]:
+    return [m["text"] for m in world.telegram.sent("sendMessage") if m["chat_id"] == chat]
+
+
+async def test_a_carrier_email_wakes_the_load_run(world: World) -> None:
+    load = await open_for_offers(world)
+    before = len(world.telegram.sent("sendMessage"))
+    world.mailbox.inbox.append(MailMessage(
+        message_id="<offer-1@carrier.example>", sender="joe@swift-haul.example",
+        sender_name="Joe Carrier", subject="Re: Load 30100001",
+        body_text="We can do it for $1,900 all in. MC 123456", received_at=datetime.now(UTC),
+    ))  # fmt: skip
+    assert await world.worker.poll_mail_once() == 1
+    stored = await loads_of(world)
+    assert stored[0].status is LoadStatus.OFFERS and len(stored[0].offers) == 1
+    record = world.db.get_message("test", "<offer-1@carrier.example>")
+    assert record is not None and (record.category, record.load_id) == ("carrier_message", load.id)
+    (notice,) = world.telegram.sent("sendMessage")[before:]
+    assert notice["chat_id"] == "1001" and notice["text"].startswith("💰 Offer on load 30100001")
+    (event,) = world.db.pending_events("test")
+    assert (event.kind, event.load_id) == ("offer", load.id)
+
+    assert await world.worker.events_pass() == 1  # the run took it and waits for more
+    assert world.db.pending_events("test") == []
+    outcome = await world.worker.flow.status(load_thread_id("test", load.id))
+    assert outcome is not None and outcome.waiting_for == ["offer"]
+    assert len(world.telegram.sent("sendMessage")) == before + 1  # no summary on top
+
+
+async def test_dispatchers_enter_phone_offers(world: World) -> None:
+    load = await open_for_offers(world)
+    tg = world.telegram
+    tg.say(BORIS, "/offer 30100001 MC123456 1850 Ops@Swift-Haul.example")
+    await world.worker.poll_telegram_once()
+    # the offset was lost (a crash right after): Telegram delivers the message again
+    world.db.set_counter("test", OFFSET_COUNTER, tg.updates[-1]["update_id"])
+    await world.worker.poll_telegram_once()
+
+    (stored,) = await loads_of(world)
+    (offer,) = stored.offers
+    assert (offer.amount, offer.mc_number, offer.channel) == (1850, "123456", "phone")
+    assert (offer.entered_by, offer.contact_email) == ("Boris", "ops@swift-haul.example")
+    boris = texts_to(world, "1002")
+    assert len(boris) == 2 and all(t.startswith("✅ Kept.") for t in boris)  # said again, kept once
+    anna = [t for t in texts_to(world, "1001") if t.startswith("💰")]
+    assert anna == [f"💰 Offer on load 30100001 ({load.lane()}): $1,850.00 from MC 123456, "
+                    "entered by Boris.\nTarget buy $732 · max buy $805 · ⚠️ above the max buy"
+                    ]  # fmt: skip
+    assert [e.kind for e in world.db.pending_events("test")] == ["offer"]
+
+    tg.say(ANNA, "/offer 30100001 MC123456 1800")  # the load's own dispatcher: one message
+    await world.worker.poll_telegram_once()
+    assert texts_to(world, "1001")[-1].startswith("✅ Kept.\n💰 Offer on load 30100001")
+    assert len([t for t in texts_to(world, "1001") if t.startswith("💰")]) == 1
+
+
+@pytest.mark.parametrize(
+    ("user", "text", "reply"),
+    [
+        (STRANGER, "/offer 30100001 MC123456 1850", "Only dispatchers can enter offers."),
+        (ANNA, "/offer 30100001 1850", "Usage: /offer"),
+        (ANNA, "/offer 30100001 MC12 1850", "Not understood: MC12"),
+        (ANNA, "/offer 99999999 MC123456 1850", "No open load matches 99999999"),
+    ],
+)
+async def test_offer_command_replies(world: World, user: int, text: str, reply: str) -> None:
+    await open_for_offers(world)
+    world.telegram.say(user, text)
+    await world.worker.poll_telegram_once()
+    assert texts_to(world, str(user))[-1].startswith(reply)
+    assert (await loads_of(world))[0].offers == []

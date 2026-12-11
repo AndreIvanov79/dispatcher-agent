@@ -44,9 +44,11 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from dispatch import offers
 from dispatch.adapters.messaging.telegram import TelegramBot, escape
 from dispatch.config import InboxSettings, TenantConfig
-from dispatch.domain import Direction, Load, LoadStatus
+from dispatch.domain import Direction, Load, LoadStatus, Offer
+from dispatch.flows import inbound
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices, mail_thread_id
 from dispatch.flows.lifecycle_graph import load_thread_id
@@ -362,6 +364,8 @@ class Worker:
                 await asyncio.to_thread(self.db.finish_event, event.id, "dropped", note)
             return False  # otherwise kept: the run gets it once it waits for this kind
         await asyncio.to_thread(self.db.finish_event, event.id, "done")
+        if outcome.status == "waiting" and event.kind in outcome.waiting_for:
+            return True  # taken in, waiting for more of the same: nothing new to say
         await self.after_run(outcome, resumed=True)
         return True
 
@@ -497,7 +501,11 @@ class Worker:
             return
         message = update.get("message") or {}
         text = (message.get("text") or "").strip()
-        if text.split(" ")[0].split("@")[0] in ("/start", "/id"):
+        command = text.split(" ")[0].split("@")[0]
+        if command == "/offer":
+            await self.handle_offer_command(message, text, update.get("update_id"))
+            return
+        if command in ("/start", "/id"):
             user = message.get("from", {})
             known = self.config.dispatcher_by_telegram(user.get("id", 0))
             reply = f"Your Telegram id: <code>{user.get('id')}</code>"
@@ -507,6 +515,50 @@ class Worker:
                 else "\nAsk your admin to add it to DISPATCHERS in .env (Name:id)."
             )
             await self.bot.send_message(message["chat"]["id"], reply)
+
+    async def handle_offer_command(
+        self, message: dict[str, Any], text: str, update_id: int | None = None
+    ) -> None:
+        """`/offer <load ref> MC123456 2100 [email]`: a dispatcher enters a carrier's
+        offer (one made by phone, say). Kept like an emailed one; the same Telegram
+        message entered twice is one offer."""
+        assert self.bot is not None
+        chat = message["chat"]["id"]
+        person = self.config.dispatcher_by_telegram(message.get("from", {}).get("id", 0))
+        if person is None:
+            await self.bot.send_message(chat, "Only dispatchers can enter offers.")
+            return
+        try:
+            ref, mc, dot, amount, email = offers.parse_offer_command(text)
+        except ValueError as exc:
+            await self.bot.send_message(chat, escape(str(exc)))
+            return
+        storage = self.flow.providers.storage
+        found = await offers.load_by_ref(storage, ref)
+        if len(found) != 1:
+            many = f"{len(found)} open loads match" if found else "No open load matches"
+            await self.bot.send_message(chat, escape(f"{many} {ref}: give the shipment id."))
+            return
+        offer = Offer(
+            id=offers.offer_id(f"telegram:{chat}:{message.get('message_id') or update_id}"),
+            load_id=found[0].id,
+            party_name=f"MC {mc}" if mc else f"DOT {dot}",
+            mc_number=mc,
+            dot_number=dot,
+            amount=amount,
+            channel="phone",
+            contact_email=email,
+            entered_by=person.name,
+        )
+        try:
+            load, _ = await offers.record(storage, offer)
+        except ValueError as exc:
+            await self.bot.send_message(chat, escape(f"Not kept: {exc}."))
+            return
+        flow = self.flow
+        await inbound.offer_kept(flow.ctx, flow.services, flow.idempotency, load, offer,
+                                 notify=load.assigned_dispatcher != person.name)  # fmt: skip
+        await self.bot.send_message(chat, escape(f"✅ Kept.\n{offers.offer_notice(load, offer)}"))
 
     async def handle_button(self, callback: dict[str, Any]) -> None:
         assert self.bot is not None
@@ -624,6 +676,8 @@ async def open_worker(
         notifier=notifier,
         document_store=LocalDocumentStore(settings.documents_dir),
         rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
+        mail_links=db,
+        events=db,
     )
     async with open_flow(
         config,

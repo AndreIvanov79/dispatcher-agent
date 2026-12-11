@@ -13,6 +13,7 @@ from pydantic import Field
 
 from dispatch.config import TenantConfig
 from dispatch.domain import EquipmentType, Load, LoadPosting, LoadStatus, transition
+from dispatch.domain.status import ON_THE_BOARDS
 from dispatch.infra.idempotency import Outbox
 from dispatch.ports.base import Capability, ConflictError, NotFoundError
 from dispatch.ports.base import Port as P
@@ -255,7 +256,7 @@ def _make_post_load(env: ToolEnv) -> ToolFn:
             raise ValueError(
                 f"already live on {', '.join(sorted(already))}: change the rate with update_posting"
             )
-        if load.status is not LoadStatus.POSTED:
+        if load.status not in ON_THE_BOARDS:
             transition(load, LoadStatus.POSTED)  # check before posting anywhere
         postings = [await board.post_load(request) for board in boards]
         updated = await _record_postings(providers, load_id, postings)
@@ -321,9 +322,7 @@ async def _record_postings(providers: Providers, load_id: str, postings: list[Lo
     for _ in range(5):
         current = await providers.storage.get(load_id)
         updated = (
-            current
-            if current.status is LoadStatus.POSTED
-            else transition(current, LoadStatus.POSTED)
+            current if current.status in ON_THE_BOARDS else transition(current, LoadStatus.POSTED)
         )
         updated = updated.model_copy(update={"postings": [*current.postings, *postings]})
         try:

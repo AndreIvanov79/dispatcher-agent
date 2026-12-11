@@ -161,3 +161,17 @@ def test_events_queue_in_order_and_dedupe(db: SystemDB, tenant: str) -> None:
     db.finish_event(pending[0].id, "done")
     db.finish_event(pending[1].id, "dropped", "not waiting")
     assert [e.id for e in db.pending_events(tenant)] == [pending[2].id]
+
+
+def test_mail_about_a_load_finds_its_answers(db: SystemDB, tenant: str) -> None:
+    db.link_mail(tenant, "<counter-1@acme>", "ld_1", "counter_offer")
+    db.link_mail(tenant, "<ratecon-2@acme>", "ld_2", "rate_confirmation")
+    db.link_mail(tenant, "<counter-1@acme>", "ld_9", "counter_offer")  # the first link stays
+    assert db.load_for_mail(tenant, ["<counter-1@acme>"]) == "ld_1"
+    # a thread: the latest of our messages in it decides
+    assert (
+        db.load_for_mail(tenant, ["<counter-1@acme>", "<x@carrier>", "<ratecon-2@acme>"]) == "ld_2"
+    )
+    assert db.load_for_mail(tenant, ["<x@carrier>"]) is None
+    assert db.load_for_mail(tenant, []) is None
+    assert db.load_for_mail("another-tenant", ["<counter-1@acme>"]) is None

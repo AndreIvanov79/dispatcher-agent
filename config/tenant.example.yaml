@@ -198,5 +198,6 @@ anthropic:
     default: {model: claude-opus-5-5, effort: medium, refusal_fallback: true}
     intake: {effort: low}         # sorting mail: a light call
     extraction: {effort: medium}
+    offer_intake: {effort: low}   # a carrier's price, when the template cannot read it
     shipper_desk: {effort: high}
     loadboard: {effort: medium}

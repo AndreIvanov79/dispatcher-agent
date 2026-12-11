@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from dispatch.extraction import run_template_parsers
 from dispatch.intake import triage_by_rules
+from dispatch.offers import read_by_template
 
 _LOAD_ID = re.compile(r"\bld_[0-9a-f]+\b")
 
@@ -120,7 +121,18 @@ TRIAGE_KEYWORDS = (
     ("rate_confirmation", ("rate confirmation", "rate con ", "load confirmation")),
     ("load_update", ("cancel", "reschedul", "updated appointment", "new appointment")),
     ("load_offer", ("load available", "can you cover", "need a truck", "if you have a truck")),
-    ("carrier_message", ("truck available", "trucks available", "my driver", "our driver")),
+    (
+        "carrier_message",
+        (
+            "truck available",
+            "trucks available",
+            "my driver",
+            "our driver",
+            "can do it for",
+            "we can cover",
+            "can haul it",
+        ),
+    ),
 )
 
 
@@ -137,6 +149,16 @@ def template_triage(text: str) -> dict[str, Any]:
                     "shipment_ids": []}  # fmt: skip
     return {"category": "other", "confidence": "low", "reason": "offline: no rule matched",
             "shipment_ids": []}  # fmt: skip
+
+
+def template_offer(text: str) -> dict[str, Any]:
+    """Answers like the offer_intake agent: the offer template, else "no offer"."""
+    found = read_by_template(text)
+    if found is not None:
+        return found.model_dump(mode="json")
+    return {"is_offer": False, "amount_usd": None, "mc_number": None, "dot_number": None,
+            "carrier_name": None, "contact_email": None, "contact_phone": None,
+            "notes": None}  # fmt: skip
 
 
 def fixed_extraction(payload: dict[str, Any]) -> Extractor:

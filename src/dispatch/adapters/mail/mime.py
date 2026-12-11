@@ -169,6 +169,8 @@ def parse_message(
         body_html=html,
         received_at=_received(msg, received_at),
         attachments=attachments,
+        in_reply_to=str(msg["In-Reply-To"] or "").strip() or None,
+        references=str(msg["References"] or "").split(),
     )
 
 
@@ -181,7 +183,7 @@ def build_message(mail: OutgoingMail, *, sender: str) -> EmailMessage:
     msg["Subject"] = mail.subject
     msg["Date"] = formatdate(localtime=False)
     domain = parseaddr(sender)[1].rpartition("@")[2] or None
-    msg["Message-ID"] = make_msgid(domain=domain)
+    msg["Message-ID"] = mail.message_id or make_msgid(domain=domain)
     if mail.in_reply_to:
         msg["In-Reply-To"] = mail.in_reply_to
         msg["References"] = mail.in_reply_to

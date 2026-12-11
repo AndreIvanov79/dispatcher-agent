@@ -25,7 +25,7 @@ from dispatch.runtime_langchain.providers import find_preset, split_model
 
 AgentRuntime = Literal["langchain", "anthropic"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
-AGENTS = ("intake", "extraction", "shipper_desk", "loadboard")
+AGENTS = ("intake", "extraction", "offer_intake", "shipper_desk", "loadboard")
 
 
 class ProviderConfig(BaseModel):

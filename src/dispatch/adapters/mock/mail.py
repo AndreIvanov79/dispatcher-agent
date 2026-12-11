@@ -59,4 +59,4 @@ class MockMailbox(CallRecorder):
     async def send(self, mail: OutgoingMail) -> str:
         self._record("send", to=mail.to, subject=mail.subject)
         self.outbox.append(mail)
-        return f"<mock-{len(self.outbox)}@mock.local>"
+        return mail.message_id or f"<mock-{len(self.outbox)}@mock.local>"

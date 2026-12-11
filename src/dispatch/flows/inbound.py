@@ -1,7 +1,11 @@
 """Inbound steps around extraction, the parts that do not depend on the agent runtime.
 
     email → intake → (carries a load?) → extract → assign → documents → notify → tender…
-                   → (an update or a carrier writing?) → notice
+                   → (a carrier writing?) → offer → (on one of our loads) the offer kept
+                                                  → (no load, no price) notice
+                   → (an update?) → notice
+
+An answer to mail we sent about a load skips sorting: it is the carrier's, on that load.
 
 Every step can run twice without doing anything twice: a retried email finds its load,
 its dispatcher, its documents and its card already there.
@@ -14,18 +18,19 @@ import hashlib
 import itertools
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
+from dispatch import offers
 from dispatch.adapters.documents.pdf import PdfDocuments
 from dispatch.config import OcrSettings
-from dispatch.domain import Load
+from dispatch.domain import Load, Offer
 from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.flows.tender import TenderContext
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.idempotency import IdempotencyStore
 from dispatch.intake import LlmTriager, MailCategory, triage
 from dispatch.notify import Notifier, RecordingNotifier
-from dispatch.ports.base import Capability, CapabilityNotSupportedError, Port
+from dispatch.ports.base import Capability, CapabilityNotSupportedError, NotFoundError, Port
 from dispatch.ports.documents import DocumentRenderer, RenderedDocument
 from dispatch.ports.mail import MailMessage
 
@@ -47,12 +52,68 @@ def _memory_rotation() -> Rotation:
     return lambda _tenant, size: next(counter) % size
 
 
+class MailLinks(Protocol):
+    """Mail we sent about loads (`SystemDB` keeps it; memory in tests)."""
+
+    def link_mail(self, tenant_id: str, message_id: str, load_id: str, purpose: str) -> None: ...
+
+    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None: ...
+
+
+class LoadEvents(Protocol):
+    """The queue the worker drains into the loads' runs (`SystemDB`; memory in tests)."""
+
+    def add_event(
+        self,
+        tenant_id: str,
+        load_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        dedupe_key: str | None = None,
+    ) -> bool: ...
+
+
+@dataclass
+class MemoryMailLinks:
+    links: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def link_mail(self, tenant_id: str, message_id: str, load_id: str, purpose: str) -> None:
+        self.links.setdefault((tenant_id, message_id), load_id)
+
+    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None:
+        found = (self.links.get((tenant_id, m)) for m in reversed(message_ids))
+        return next((load_id for load_id in found if load_id), None)
+
+
+@dataclass
+class MemoryEvents:
+    queued: list[dict[str, Any]] = field(default_factory=list)
+
+    def add_event(
+        self,
+        tenant_id: str,
+        load_id: str,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        dedupe_key: str | None = None,
+    ) -> bool:
+        if dedupe_key and any(e["dedupe_key"] == dedupe_key for e in self.queued):
+            return False
+        self.queued.append({"tenant_id": tenant_id, "load_id": load_id, "kind": kind,
+                            "payload": payload or {}, "dedupe_key": dedupe_key})  # fmt: skip
+        return True
+
+
 @dataclass
 class InboundServices:
     notifier: Notifier = field(default_factory=RecordingNotifier)
     document_store: LocalDocumentStore | None = None  # None: no documents kept
     rotation: Rotation = field(default_factory=_memory_rotation)
     renderer: DocumentRenderer | None = None  # default: the built-in PDF renderer
+    mail_links: MailLinks = field(default_factory=MemoryMailLinks)
+    events: LoadEvents = field(default_factory=MemoryEvents)
 
 
 def renderer_for(ctx: TenderContext, services: InboundServices) -> DocumentRenderer:
@@ -196,12 +257,97 @@ async def notice(
     msg: MailMessage,
     category: str,
     reason: str,
+    load_id: str | None = None,
 ) -> None:
-    """An update or a carrier's message: tell people, no load is created."""
+    """An update or a carrier's message: tell people, no load is created. With a load,
+    its dispatcher hears it."""
     key = f"{ctx.config.tenant_id}:notice:{msg.message_id}"
     if idempotency.get(key):
         return
+    load = await ctx.providers.storage.get(load_id) if load_id else None
     label = category.replace("_", " ")
-    text = f"📨 {label}: {msg.subject}\nfrom {msg.sender}\n{reason}"
-    await services.notifier.notice(text)
+    about = f" about load {load.refs.shipment_id or load.id}" if load else ""
+    text = f"📨 {label}{about}: {msg.subject}\nfrom {msg.sender}\n{reason}"
+    await services.notifier.notice(text, load)
+    idempotency.put(key, "sent")
+
+
+# --- carriers' offers ------------------------------------------------------------------
+
+
+async def answered_load(
+    ctx: TenderContext, services: InboundServices, msg: MailMessage
+) -> str | None:
+    """The load whose mail this email answers (In-Reply-To, References), if any."""
+    thread = [*msg.references, *([msg.in_reply_to] if msg.in_reply_to else [])]
+    if not thread:
+        return None
+    links = services.mail_links
+    return await asyncio.to_thread(links.load_for_mail, ctx.config.tenant_id, thread)
+
+
+async def take_offer(
+    ctx: TenderContext,
+    services: InboundServices,
+    idempotency: IdempotencyStore,
+    msg: MailMessage,
+    reader: offers.OfferReader,
+    load_id: str | None = None,
+) -> dict[str, Any]:
+    """A carrier's email: find the load, read the offer, keep it and wake the load's run.
+    Returns the state values; `offer_note` says why nothing was kept."""
+    storage = ctx.providers.storage
+    tenant = ctx.config.tenant_id
+    if load_id:
+        try:
+            load, how = await storage.get(load_id), "an answer to our mail about it"
+        except NotFoundError:
+            return {"load_id": None, "offer_note": f"It answers our mail about load {load_id}, "
+                    "which is gone."}  # fmt: skip
+    else:
+
+        async def answers(thread: list[str]) -> str | None:
+            return await asyncio.to_thread(services.mail_links.load_for_mail, tenant, thread)
+
+        found, how = await offers.link(storage, msg, answers)
+        if found is None:
+            return {"offer_note": f"Not linked to a load: {how}."}
+        load = found
+    ours = [n for n in (ctx.config.company.mc_number,) if n]
+    reading, source = await offers.read_offer(msg, reader, ours=ours)
+    values: dict[str, Any] = {"load_id": load.id, "offer_source": source}
+    offer = offers.offer_from_email(load, msg, reading)
+    if offer is None:
+        return {**values, "offer_note": f"Linked to the load by {how}; no price in it."}
+    try:
+        load, _ = await offers.record(storage, offer)
+    except ValueError as exc:
+        return {**values, "offer_note": f"An offer of ${offer.amount:,.2f}, not kept: {exc}."}
+    await offer_kept(ctx, services, idempotency, load, offer)
+    return {**values, "offer_id": offer.id}
+
+
+async def offer_kept(
+    ctx: TenderContext,
+    services: InboundServices,
+    idempotency: IdempotencyStore,
+    load: Load,
+    offer: Offer,
+    *,
+    notify: bool = True,
+) -> None:
+    """Wake the load's run and tell its dispatcher (`notify`), each once per offer."""
+    tenant = ctx.config.tenant_id
+    await asyncio.to_thread(
+        services.events.add_event,
+        tenant,
+        load.id,
+        "offer",
+        {"offer_id": offer.id},
+        dedupe_key=f"offer:{offer.id}",
+    )
+    key = f"{tenant}:offer:{offer.id}"
+    if not notify or idempotency.get(key):
+        return
+    await services.notifier.notice(offers.offer_notice(load, offer), load)
     idempotency.put(key, "sent")

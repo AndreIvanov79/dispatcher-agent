@@ -21,6 +21,7 @@ from dispatch.testing.scenarios import (
     Scenario,
     Turn,
     template_extraction,
+    template_offer,
     template_triage,
 )
 
@@ -129,4 +130,6 @@ def offline_model_factory(agent: str) -> BaseChatModel:
         return scripted_model(extraction_script())
     if agent == "intake":
         return scripted_model(extraction_script(template_triage))
+    if agent == "offer_intake":
+        return scripted_model(extraction_script(template_offer))
     return scripted_model(scenario_script(SCENARIOS[agent]))

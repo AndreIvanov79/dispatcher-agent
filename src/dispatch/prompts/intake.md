@@ -15,7 +15,8 @@ Categories:
 - `load_update`: a change, delay, re-schedule or cancellation of a load already known,
   without a full new load.
 - `carrier_message`: a carrier, dispatcher or driver writes to us about trucks,
-  capacity, a quote or the status of a load they haul.
+  capacity, a quote or the status of a load they haul; also a carrier answering one of
+  our postings with a price for it ("can do it for $2,100, MC 123456").
 - `other`: anything else: invoices and payments, newsletters, marketing, account
   notices, internal mail, spam.
 

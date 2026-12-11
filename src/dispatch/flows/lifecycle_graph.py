@@ -18,7 +18,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from dispatch.domain import LoadStatus
+from dispatch.domain.status import ON_THE_BOARDS
 from dispatch.flows import tender
 from dispatch.flows.agent_steps import AgentStep, AgentSteps, merge_runs
 
@@ -88,7 +88,7 @@ def build_lifecycle(
 
     async def after_post(state: LoadState) -> str:
         load = await storage.get(state["load_id"])
-        return "wait_offers" if load.status is LoadStatus.POSTED else "wait_post"
+        return "wait_offers" if load.status in ON_THE_BOARDS else "wait_post"
 
     graph = StateGraph(LoadState)
     graph.add_node("price", price)

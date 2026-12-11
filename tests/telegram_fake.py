@@ -52,12 +52,14 @@ class FakeTelegram:
         )
 
     def say(self, user_id: int, text: str) -> None:
+        update_id = self._update_id()
         self.updates.append(
             {
-                "update_id": self._update_id(),
-                "message": {"from": {"id": user_id}, "chat": {"id": user_id}, "text": text},
+                "update_id": update_id,
+                "message": {"message_id": 500 + update_id, "from": {"id": user_id},
+                            "chat": {"id": user_id}, "text": text},
             }
-        )
+        )  # fmt: skip
 
     def _update_id(self) -> int:
         self.next_update_id += 1

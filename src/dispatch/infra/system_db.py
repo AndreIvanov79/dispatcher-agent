@@ -113,6 +113,15 @@ audit_log = Table(
     Column("at", String, nullable=False),
 )
 
+mail_links = Table(  # mail we sent about a load: answers to it belong to that load
+    "mail_links",
+    metadata,
+    Column("tenant_id", String, primary_key=True),
+    Column("message_id", String, primary_key=True),
+    Column("load_id", String, nullable=False),
+    Column("purpose", String, nullable=False),
+    Column("created_at", String, nullable=False),
+)
 events = Table(
     "events",
     metadata,
@@ -479,6 +488,37 @@ class SystemDB:
             return
         with write_transaction(self.engine) as conn:
             conn.execute(update(outbox).where(outbox.c.key.in_(keys)).values(announced=1))
+
+    # --- mail about loads ---------------------------------------------------------------
+
+    def link_mail(self, tenant_id: str, message_id: str, load_id: str, purpose: str) -> None:
+        """Remember that mail with this Message-ID was about this load."""
+        stmt = (
+            self._upsert()(mail_links)
+            .values(
+                tenant_id=tenant_id,
+                message_id=message_id,
+                load_id=load_id,
+                purpose=purpose,
+                created_at=utcnow().isoformat(),
+            )
+            .on_conflict_do_nothing(index_elements=["tenant_id", "message_id"])
+        )
+        with write_transaction(self.engine) as conn:
+            conn.execute(stmt)
+
+    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None:
+        """The load an answer belongs to: the latest of its thread's Message-IDs we sent."""
+        if not message_ids:
+            return None
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(mail_links.c.message_id, mail_links.c.load_id).where(
+                    (mail_links.c.tenant_id == tenant_id) & mail_links.c.message_id.in_(message_ids)
+                )
+            ).all()
+        found = {row.message_id: row.load_id for row in rows}
+        return next((found[m] for m in reversed(message_ids) if m in found), None)
 
     # --- events ------------------------------------------------------------------------
 

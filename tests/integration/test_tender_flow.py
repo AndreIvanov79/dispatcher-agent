@@ -247,6 +247,7 @@ async def test_runtimes_can_be_mixed_per_agent() -> None:
         assert flow.runtimes == {
             "intake": "anthropic",
             "extraction": "langchain",
+            "offer_intake": "anthropic",
             "shipper_desk": "anthropic",
             "loadboard": "anthropic",
         }

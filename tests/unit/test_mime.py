@@ -81,3 +81,25 @@ def test_reply_headers_and_attachments_roundtrip() -> None:
     parsed = parse_message(msg.as_bytes())
     assert parsed.body_text.strip() == "Accepted."
     assert [a.filename for a in parsed.attachments] == ["sheet.pdf"]
+    assert parsed.in_reply_to == "<s100@shipper.example>"
+    assert parsed.references == ["<s100@shipper.example>"]
+
+
+def test_a_stable_message_id_is_sent_as_given() -> None:
+    """A resend keeps its Message-ID: answers to either copy find the same load."""
+    out = OutgoingMail(to=["c@example.com"], subject="Rate con", body_text="Sign, please.",
+                       message_id="<ratecon-ld_1@acme.example>")  # fmt: skip
+    msg = build_message(out, sender="dispatch@acme.example")
+    assert msg["Message-ID"] == "<ratecon-ld_1@acme.example>"
+    assert msg["In-Reply-To"] is None
+    parsed = parse_message(msg.as_bytes())
+    assert (parsed.in_reply_to, parsed.references) == (None, [])
+
+
+def test_a_long_thread_lists_every_reference() -> None:
+    raw = make_raw(message_id="<r3@carrier.example>")
+    head, _, body = raw.partition(b"\n\n")
+    extra = b"In-Reply-To: <r2@acme.example>\nReferences: <r1@acme.example>\n <r2@acme.example>\n"
+    parsed = parse_message(head + b"\n" + extra + b"\n" + body)
+    assert parsed.in_reply_to == "<r2@acme.example>"
+    assert parsed.references == ["<r1@acme.example>", "<r2@acme.example>"]

@@ -23,6 +23,7 @@ from dispatch.testing.scenarios import (
     Scenario,
     Turn,
     template_extraction,
+    template_offer,
     template_triage,
 )
 
@@ -33,6 +34,8 @@ Responder = Callable[[str, dict[str, Any]], Reply | None]  # (agent, request bod
 def agent_for(body: dict[str, Any]) -> str:
     if fmt := (body.get("output_config") or {}).get("format"):
         fields = fmt.get("schema", {}).get("properties", {})
+        if "is_offer" in fields:
+            return "offer_intake"
         return "intake" if "category" in fields else "extraction"
     names = {t["name"] for t in body.get("tools", [])}
     if "accept_tender" in names:
@@ -81,11 +84,13 @@ class FakeAnthropicAPI:
         scenarios: dict[str, Scenario] | None = None,
         extractor: Extractor = template_extraction,
         triager: Extractor = template_triage,
+        offer_reader: Extractor = template_offer,
         responder: Responder | None = None,
     ) -> None:
         self.scenarios = scenarios or SCENARIOS
         self.extractor = extractor
         self.triager = triager
+        self.offer_reader = offer_reader
         self.responder = responder
         self.requests: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
@@ -121,9 +126,10 @@ class FakeAnthropicAPI:
     def _default(self, agent: str, body: dict[str, Any]) -> Reply:
         n = uuid.uuid4().hex[:12]  # unique across processes, like real ids
         thinking = {"type": "thinking", "thinking": "", "signature": f"sig-{agent}-{n}"}
-        if agent in ("extraction", "intake"):
+        if agent in ("extraction", "intake", "offer_intake"):
             text = "\n".join(t.text for t in to_turns(body["messages"]) if t.kind == "user")
-            answer = self.extractor if agent == "extraction" else self.triager
+            answer = {"extraction": self.extractor, "intake": self.triager,
+                      "offer_intake": self.offer_reader}[agent]  # fmt: skip
             payload = json.dumps(answer(text))
             return {
                 "content": [thinking, {"type": "text", "text": payload}],
