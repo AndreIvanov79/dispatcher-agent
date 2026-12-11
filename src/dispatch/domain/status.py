@@ -44,6 +44,11 @@ class LoadStatus(StrEnum):
 S = LoadStatus
 
 TERMINAL: frozenset[LoadStatus] = frozenset({S.PAID, S.CANCELLED, S.TENDER_DECLINED})
+# a carrier has the load: what we pay is agreed
+BOOKED_OR_LATER: frozenset[LoadStatus] = frozenset(
+    {S.BOOKED, S.DISPATCHED, S.AT_PICKUP, S.IN_TRANSIT, S.AT_DELIVERY, S.DELIVERED,
+     S.POD_RECEIVED, S.INVOICED, S.PAID}
+)  # fmt: skip
 
 _TAIL: dict[LoadStatus, set[LoadStatus]] = {
     S.BOOKED: {S.DISPATCHED},

@@ -5,7 +5,15 @@ from __future__ import annotations
 from datetime import timedelta
 from decimal import Decimal
 
-from dispatch.domain import LaneHistory, Load, MarketView, Miles, PricingSettings, SourceRef
+from dispatch.domain import (
+    LaneHistory,
+    Load,
+    LoadPosting,
+    MarketView,
+    Miles,
+    PricingSettings,
+    SourceRef,
+)
 from dispatch.domain.pricing import recommend
 from dispatch.extraction import run_template_parsers
 from dispatch.extraction.mapping import to_load
@@ -124,3 +132,16 @@ def test_deadline_cards_say_what_to_do() -> None:
     late = deadline_card(load, due + timedelta(minutes=1), overdue=True, run="stopped")
     assert late.splitlines()[0] == "⌛ <b>Tender 30100001: the response deadline passed</b>"
     assert late.splitlines()[-1] == "Its run stopped on an error: it needs a person."
+
+
+def test_changing_and_removing_postings_read_as_questions() -> None:
+    posting = LoadPosting(load_id="x", board="dat", posting_id="dat-7", rate=Decimal(732))
+    load = priced(tender()).model_copy(update={"postings": [posting]})
+    text = card("update_posting", load, load_id=load.id, rate=850)
+    assert text.splitlines()[0] == "🔔 <b>Change the posted rate of load 30100001 to $850.00?</b>"
+    assert "Live now: dat dat-7 at $732.00" in text
+    assert "Carriers are offered $850.00 · tender pays $1,000.00 · margin $150.00" in text
+    assert "⚠️ The offer is above the max buy." in text
+    gone = card("remove_postings", load, load_id=load.id)
+    assert gone.splitlines()[0] == "🔔 <b>Take load 30100001 off the load boards?</b>"
+    assert "Comes down: dat dat-7 at $732.00" in gone

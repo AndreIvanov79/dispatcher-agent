@@ -67,9 +67,17 @@ class TruckMatch(BaseModel):
 
 
 class LoadBoard(Provider, Protocol):
+    board_name: str  # what its postings carry as `LoadPosting.board`
+
     async def post_load(self, request: PostingRequest) -> LoadPosting: ...
 
-    async def remove_posting(self, posting_id: str) -> None: ...
+    async def update_posting(self, posting_id: str, rate: Decimal) -> LoadPosting:
+        """Change the rate of a live posting; NotFoundError if it is gone."""
+        ...
+
+    async def remove_posting(self, posting_id: str) -> None:
+        """Take a posting down; NotFoundError if the board no longer has it."""
+        ...
 
     async def search_loads(self, criteria: SearchCriteria) -> list[LoadMatch]: ...
 

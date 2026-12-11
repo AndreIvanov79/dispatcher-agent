@@ -60,8 +60,8 @@ providers:
 # Rules compare tool arguments: ops eq ne lt lte gt gte in not_in exists missing.
 # Besides the arguments, some actions give policies facts the model cannot change:
 #   accept_tender, decline_tender: price_decision (accept | decline | review), margin_pct
-#   post_load: rate_to_target, rate_to_max_buy (the offered rate ÷ the price check's
-#              target or max buy; 1.0 = equal)
+#   post_load, update_posting: rate_to_target, rate_to_max_buy (the offered rate ÷ the
+#              price check's target or max buy; 1.0 = equal)
 policies:
   default_external: approve   # anything that leaves the system needs a dispatcher at first
   default_internal: auto
@@ -79,6 +79,11 @@ policies:
         - {arg: rate, op: gt, value: 10000}   # sanity cap against a runaway rate
         # never offer carriers more than the price check's max buy:
         # - {arg: rate_to_max_buy, op: gt, value: 1}
+    update_posting:             # a new rate on a load that is already posted
+      mode: approve
+      deny_if:
+        - {arg: rate, op: gt, value: 10000}
+    remove_postings: {mode: auto}   # taking a load off the boards is always safe
     send_message: {mode: approve}
 
 # Price check of every brokered tender (no model; see src/dispatch/domain/pricing.py).

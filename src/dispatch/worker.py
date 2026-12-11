@@ -10,10 +10,13 @@ pass; after `max_attempts` the email is set aside and people are told. A button 
 decides an approval once, resumes the run, and the next approval, if any, arrives as
 a new card.
 
-Tender deadlines: once a minute the worker looks at undecided brokered tenders. One
-reminder goes to the load's dispatcher `deadlines.remind_before_minutes` before the
-response is due (with a "Decide again" button when nobody decided it), and one notice
-when it is past due. Nothing is declined by itself.
+Once a minute the worker also looks at deadlines and postings:
+- undecided brokered tenders: one reminder goes to the load's dispatcher
+  `deadlines.remind_before_minutes` before the response is due (with a "Decide again"
+  button when nobody decided it), and one notice when it is past due. Nothing is
+  declined by itself;
+- postings: a load that is booked or cancelled, or whose pickup date has passed, comes
+  off the load boards, and its dispatcher is told.
 
 A load's run that waits for something (an offer, a "decide again") gets it from the
 `events` queue: the events loop hands each event over when the run waits for its
@@ -63,6 +66,7 @@ from dispatch.notify import (
 from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
 from dispatch.ports.mail import MailMessage, MailProvider
 from dispatch.ports.storage import LoadQuery
+from dispatch.postings import take_down, why_take_down
 from dispatch.registry import build_providers
 from dispatch.settings import Settings
 
@@ -73,6 +77,12 @@ START_COUNTER = "mail_start_epoch"  # when the worker first read mail (scan: new
 UNDECIDED = [LoadStatus.PARSED, LoadStatus.PRICED]  # a brokered tender nobody answered yet
 OVERDUE_NOTICE_WINDOW = timedelta(days=1)  # no notice for deadlines long gone (old loads)
 DEADLINE_LOOKBACK = timedelta(days=30)  # tenders older than this are not deadline matters
+# loads that may have postings (they get them when posted)
+NOT_POSTED = {LoadStatus.NEW, LoadStatus.PARSED, LoadStatus.PRICED, LoadStatus.TENDER_ACCEPTED,
+              LoadStatus.TENDER_DECLINED}  # fmt: skip
+POSTED_OR_LATER = [status for status in LoadStatus if status not in NOT_POSTED]
+POSTINGS_LOOKBACK = timedelta(days=60)
+QUIET_AFTER = timedelta(days=1)  # postings stale for longer come down without a message
 
 
 async def mail_since(
@@ -131,7 +141,7 @@ class Worker:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._mail_loop())
             tasks.create_task(self._events_loop())
-            tasks.create_task(self._deadline_loop())
+            tasks.create_task(self._monitor_loop())
             if self.bot is not None:
                 tasks.create_task(self._telegram_loop())
 
@@ -179,12 +189,13 @@ class Worker:
                 log.exception("events pass failed; retrying in %s s", self.event_seconds)
             await asyncio.sleep(self.event_seconds)
 
-    async def _deadline_loop(self) -> None:
+    async def _monitor_loop(self) -> None:
         while True:
-            try:
-                await self.deadline_pass()
-            except Exception:
-                log.exception("deadline check failed")
+            for name, check in (("deadline", self.deadline_pass), ("postings", self.postings_pass)):
+                try:
+                    await check()
+                except Exception:
+                    log.exception("%s check failed", name)
             await asyncio.sleep(self.config.deadlines.check_seconds)
 
     async def _telegram_loop(self) -> None:
@@ -418,6 +429,40 @@ class Worker:
             sent += 1
         return sent
 
+    # --- postings ---------------------------------------------------------------------
+
+    async def postings_pass(self, now: datetime | None = None) -> int:
+        """Take postings down once a load no longer needs carriers: booked, cancelled,
+        or the pickup date has passed. Returns how many loads came off the boards. The
+        dispatcher is told, except for postings long stale (an old load cleaned up)."""
+        now = now or datetime.now(UTC)
+        providers = self.flow.providers
+        query = LoadQuery(
+            statuses=POSTED_OR_LATER, created_after=now - POSTINGS_LOOKBACK, limit=1000
+        )
+        count = 0
+        for load in await providers.storage.find(query):
+            why = why_take_down(load, now)
+            if why is None:
+                continue
+            reason, status = why
+            done = await take_down(providers, load, status=status)
+            for problem in done.problems:
+                log.warning("load %s: a posting did not come down: %s", load.id, problem)
+            if not done.changed:
+                continue
+            count += 1
+            removed = [f"{p.board} {p.posting_id}" for p in done.changed]
+            self.flow.audit.record("postings.removed", load_id=load.id, reason=reason,
+                                   postings=removed)  # fmt: skip
+            if status == "expired" and _stale_since(load, now) > QUIET_AFTER:
+                continue
+            boards = ", ".join(sorted({p.board for p in done.changed}))
+            name = load.refs.shipment_id or load.id
+            await self._tell_about(f"📤 Load {name} is off the load boards ({boards}): {reason}.",
+                                   done.load)  # fmt: skip
+        return count
+
     async def _run_state(self, load_id: str) -> RunState:
         outcome = await self.flow.status(load_thread_id(self.tenant, load_id))
         if outcome is None:
@@ -544,6 +589,16 @@ class Worker:
                                      f"{shown}\n\n🔁 Asked to decide again by "
                                      f"{escape(person.name)}")  # fmt: skip
         await answer(callback["id"], "🔁 The desk looks at it again")
+
+
+def _stale_since(load: Load, now: datetime) -> timedelta:
+    """How long ago the pickup day ended (zero if it has not)."""
+    origin = load.origin
+    if origin is None or origin.appointment is None:
+        return timedelta(0)
+    start = origin.appointment.start
+    day_end = datetime.combine(start.date() + timedelta(days=1), datetime.min.time(), start.tzinfo)
+    return max(now - day_end, timedelta(0))
 
 
 def summary(load: Load, values: dict[str, Any]) -> str:

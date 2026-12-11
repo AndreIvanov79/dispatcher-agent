@@ -13,14 +13,14 @@ import pytest
 from dispatch.adapters.messaging.telegram import TelegramBot, keyboard, who_wrote
 from dispatch.adapters.mock.mail import MockMailbox
 from dispatch.config import InboxSettings
-from dispatch.domain import Load
+from dispatch.domain import Load, LoadStatus, Stop, TimeWindow
 from dispatch.flows.base import RunOutcome
 from dispatch.flows.inbound import InboundServices
 from dispatch.flows.tender_graph import open_flow
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.system_db import SystemDB, approval_cards
 from dispatch.notify import TelegramNotifier
-from dispatch.ports.base import AuthenticationError, PortError
+from dispatch.ports.base import AuthenticationError, Port, PortError
 from dispatch.ports.mail import MailMessage
 from dispatch.ports.storage import LoadQuery
 from dispatch.worker import START_COUNTER, Worker
@@ -521,3 +521,74 @@ async def test_no_deadline_notice_for_a_tender_that_came_in_late_or_long_ago(
     assert await world.worker.deadline_pass() == 0
     await due_in(world, -60 * 48)  # due two days ago: an old load, not news
     assert await world.worker.deadline_pass() == 0
+
+
+# --- postings --------------------------------------------------------------------------
+
+
+async def posted_load(world: World) -> Load:
+    """The tender accepted and posted, both by buttons."""
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    for _ in range(2):
+        card = cards_sent(tg)[-1]
+        tg.press(ANNA, dict(tg.buttons(card))["✅ Approve"], card)
+        await world.worker.poll_telegram_once()
+    (load,) = await loads_of(world)
+    assert load.status is LoadStatus.POSTED and [p.status for p in load.postings] == ["active"]
+    return load
+
+
+async def change(world: World, load: Load, **update: object) -> Load:
+    storage = world.worker.flow.providers.storage
+    current = await storage.get(load.id)
+    return await storage.upsert(current.model_copy(update=update), expected_version=current.version)
+
+
+def with_pickup(load: Load, start: datetime) -> list[Stop]:
+    origin = load.stops[0]
+    assert origin.appointment is not None
+    local = start.astimezone(origin.appointment.start.tzinfo)
+    return [origin.model_copy(update={"appointment": TimeWindow(start=local)}), *load.stops[1:]]
+
+
+async def test_postings_come_down_the_day_after_pickup(world: World) -> None:
+    load = await posted_load(world)
+    board = world.worker.flow.providers.all(Port.LOADBOARD)[0]
+    now = datetime.now(UTC)
+    await change(world, load, stops=with_pickup(load, now))
+    assert await world.worker.postings_pass(now) == 0  # the pickup day is not over
+
+    yesterday = await change(world, load, stops=with_pickup(load, now - timedelta(days=1)))
+    assert await world.worker.postings_pass(now) == 1
+    assert await world.worker.postings_pass(now) == 0  # once
+    origin = yesterday.origin
+    assert origin is not None and origin.appointment is not None
+    day = f"{origin.appointment.start:%m/%d}"
+    notice = world.telegram.sent("sendMessage")[-1]
+    assert notice["chat_id"] == "1001"
+    assert notice["text"] == (
+        f"📤 Load 30100001 is off the load boards (mockboard): its pickup date {day} has passed."
+    )
+    (stored,) = await loads_of(world)
+    assert [p.status for p in stored.postings] == ["expired"]
+    assert board.count("remove_posting") == 1
+    (entry,) = world.db.audit_log("test").events("postings.removed")
+    assert entry.data["postings"] == ["mockboard mockboard-00001"]
+
+
+async def test_a_booked_load_comes_off_the_boards(world: World) -> None:
+    load = await posted_load(world)
+    for status in (LoadStatus.OFFERS, LoadStatus.CARRIER_VETTED, LoadStatus.BOOKED):
+        load = await change(world, load, status=status)
+    assert await world.worker.postings_pass() == 1
+    assert world.telegram.sent("sendMessage")[-1]["text"].endswith(": the load is booked.")
+
+
+async def test_long_stale_postings_are_cleaned_up_quietly(world: World) -> None:
+    await posted_load(world)  # the fixture's pickup was in 2025
+    sent = len(world.telegram.sent("sendMessage"))
+    assert await world.worker.postings_pass() == 1
+    assert len(world.telegram.sent("sendMessage")) == sent
+    (stored,) = await loads_of(world)
+    assert [p.status for p in stored.postings] == ["expired"]

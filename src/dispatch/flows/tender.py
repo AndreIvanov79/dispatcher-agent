@@ -51,7 +51,9 @@ SHIPPER_DESK = AgentSpec(
     "shipper_desk",
     ("get_load", "get_price", "accept_tender", "decline_tender"),
 )
-LOADBOARD = AgentSpec("loadboard", "loadboard", ("get_load", "get_price", "post_load"))
+LOADBOARD = AgentSpec(
+    "loadboard", "loadboard", ("get_load", "get_price", "post_load", "update_posting")
+)
 EXTRACTION_MAX_MODEL_CALLS = 3
 
 

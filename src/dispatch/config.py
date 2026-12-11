@@ -213,7 +213,9 @@ class DeadlineSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     remind_before_minutes: float = Field(default=60, gt=0)
-    check_seconds: float = Field(default=60, gt=0, description="How often the worker looks")
+    check_seconds: float = Field(
+        default=60, gt=0, description="How often the worker checks deadlines and postings"
+    )
 
 
 DISPATCHERS_ENV = "DISPATCHERS"

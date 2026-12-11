@@ -17,6 +17,7 @@ class MockLoadBoard(CallRecorder):
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
         {
             Capability.POST_LOAD,
+            Capability.UPDATE_POSTING,
             Capability.REMOVE_POSTING,
             Capability.SEARCH_LOADS,
             Capability.SEARCH_TRUCKS,
@@ -39,10 +40,18 @@ class MockLoadBoard(CallRecorder):
         self.postings[posting.posting_id] = posting
         return posting
 
+    async def update_posting(self, posting_id: str, rate: Decimal) -> LoadPosting:
+        self._record("update_posting", posting_id=posting_id, rate=str(rate))
+        posting = self.postings.get(posting_id)
+        if posting is None or posting.status != "active":
+            raise NotFoundError(f"posting {posting_id} is not live on {self.board_name}")
+        self.postings[posting_id] = posting.model_copy(update={"rate": rate})
+        return self.postings[posting_id]
+
     async def remove_posting(self, posting_id: str) -> None:
         self._record("remove_posting", posting_id=posting_id)
-        if posting_id not in self.postings:
-            raise NotFoundError(posting_id)
+        if posting_id not in self.postings or self.postings[posting_id].status != "active":
+            raise NotFoundError(f"posting {posting_id} is not live on {self.board_name}")
         self.postings[posting_id] = self.postings[posting_id].model_copy(
             update={"status": "removed"}
         )

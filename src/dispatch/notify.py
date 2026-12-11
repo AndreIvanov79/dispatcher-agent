@@ -232,11 +232,15 @@ def _post_card(args: dict[str, Any], load: Load | None, boards: Sequence[str]) -
     if load is None:
         return None
     where = f"load boards ({', '.join(boards)})" if boards else "load boards"
-    lines = [_trip(load)]
-    try:
-        offered: Decimal | None = Decimal(str(args.get("rate")))
-    except ArithmeticError:
-        offered = None
+    lines = [_trip(load), *_offer_money(load, _rate_arg(args))]
+    if comments := args.get("comments"):
+        lines.append(f"For carriers: <i>{escape(str(comments))}</i>")
+    return f"Post load {load.refs.shipment_id or load.id} to {where}?", lines
+
+
+def _offer_money(load: Load, offered: Decimal | None) -> list[str]:
+    """What carriers would be offered against what the tender pays and the price check."""
+    lines = []
     money = [f"Carriers are offered {_money(offered)}"] if offered is not None else []
     if (pays := _tender_pays(load)) is not None:
         money.append(f"tender pays {_money(pays)}")
@@ -250,9 +254,41 @@ def _post_card(args: dict[str, Any], load: Load | None, boards: Sequence[str]) -
         lines.append(escape(check))
         if offered is not None and offered > price.max_buy:
             lines.append("⚠️ The offer is above the max buy.")
-    if comments := args.get("comments"):
-        lines.append(f"For carriers: <i>{escape(str(comments))}</i>")
-    return f"Post load {load.refs.shipment_id or load.id} to {where}?", lines
+    return lines
+
+
+def _rate_arg(args: dict[str, Any]) -> Decimal | None:
+    try:
+        return Decimal(str(args.get("rate")))
+    except ArithmeticError:
+        return None
+
+
+def _live_postings(load: Load) -> list[str]:
+    return [f"{p.board} {p.posting_id}" + (f" at {_money(p.rate)}" if p.rate is not None else "")
+            for p in load.postings if p.status == "active"]  # fmt: skip
+
+
+def _update_posting_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    lines = [_trip(load)]
+    if live := _live_postings(load):
+        lines.append(escape("Live now: " + ", ".join(live)))
+    lines += _offer_money(load, _rate_arg(args))
+    name = load.refs.shipment_id or load.id
+    rate = _rate_arg(args)
+    to = f" to {_money(rate)}" if rate is not None else ""
+    return f"Change the posted rate of load {name}{to}?", lines
+
+
+def _remove_postings_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    lines = [_trip(load)]
+    if live := _live_postings(load):
+        lines.append(escape("Comes down: " + ", ".join(live)))
+    return f"Take load {load.refs.shipment_id or load.id} off the load boards?", lines
 
 
 def _message_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
@@ -275,6 +311,8 @@ APPROVAL_CARDS: dict[str, CardBuilder] = {
     "accept_tender": _accept_card,
     "decline_tender": _decline_card,
     "post_load": _post_card,
+    "update_posting": _update_posting_card,
+    "remove_postings": _remove_postings_card,
     "send_message": _message_card,
 }
 

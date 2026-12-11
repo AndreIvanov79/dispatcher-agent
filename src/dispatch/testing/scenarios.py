@@ -95,7 +95,13 @@ def loadboard(turns: list[Turn]) -> Action:
         if target is None:
             return Reply("Not posted: the load needs a rate from a dispatcher.")
         rate = Decimal(str(target)).quantize(Decimal("1"), ROUND_HALF_UP)
-        return CallTool("post_load", {"load_id": load_id, "rate": float(rate)})
+        load = next(t for t in turns if t.kind == "tool_result" and t.name == "get_load")
+        live = [p for p in json.loads(load.text)["postings"] if p["status"] == "active"]
+        if not live:
+            return CallTool("post_load", {"load_id": load_id, "rate": float(rate)})
+        if all(p["rate"] is not None and Decimal(str(p["rate"])) == rate for p in live):
+            return Reply(f"Already posted at {rate}.")
+        return CallTool("update_posting", {"load_id": load_id, "rate": float(rate)})
     if last.kind == "tool_result":
         return _finish(last, "Posted: {content}", "Not posted")
     raise ValueError(f"unexpected turn {last.kind}")

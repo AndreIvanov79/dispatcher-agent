@@ -20,6 +20,7 @@ from dispatch.ports.loadboard import PostingRequest, SearchCriteria
 from dispatch.ports.mail import OutgoingMail
 from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
+from dispatch.postings import board_name, change_rate, live, take_down
 from dispatch.pricing import price_load
 from dispatch.registry import Providers
 from dispatch.tools.base import PolicyArgsFn, Tool, ToolFn, make_tool
@@ -248,6 +249,12 @@ def _make_post_load(env: ToolEnv) -> ToolFn:
             comments=comments,
         )
         boards = providers.with_capability(P.LOADBOARD, Capability.POST_LOAD)
+        already = {p.board for p in live(load)}
+        boards = [b for b in boards if board_name(b) not in already]
+        if not boards:  # posting again would put a second copy on the board
+            raise ValueError(
+                f"already live on {', '.join(sorted(already))}: change the rate with update_posting"
+            )
         if load.status is not LoadStatus.POSTED:
             transition(load, LoadStatus.POSTED)  # check before posting anywhere
         postings = [await board.post_load(request) for board in boards]
@@ -261,6 +268,51 @@ def _make_post_load(env: ToolEnv) -> ToolFn:
         )
 
     return post_load
+
+
+def _make_update_posting(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
+    async def update_posting(
+        load_id: LoadId,
+        rate: Annotated[float, Field(description="New all-in rate in USD offered to carriers")],
+    ) -> str:
+        """Change the rate of the load's live postings on the load boards. For a load
+        that is already posted, use this instead of post_load."""
+        load = await providers.storage.get(load_id)
+        if not live(load):
+            raise ValueError("the load has no live postings; post it with post_load")
+        done = await change_rate(providers, load, Decimal(str(rate)))
+        if not done.changed:
+            raise ValueError("no posting was changed: " + "; ".join(done.problems))
+        return to_json(
+            {
+                "load_id": load_id,
+                "updated": [p.model_dump(mode="json") for p in done.changed],
+                "problems": done.problems,
+            }
+        )
+
+    return update_posting
+
+
+def _make_remove_postings(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
+    async def remove_postings(load_id: LoadId) -> str:
+        """Take all of the load's postings off the load boards (for example once a
+        carrier is booked)."""
+        load = await providers.storage.get(load_id)
+        done = await take_down(providers, load)
+        return to_json(
+            {
+                "load_id": load_id,
+                "removed": [f"{p.board} {p.posting_id}" for p in done.changed],
+                "problems": done.problems,
+            }
+        )
+
+    return remove_postings
 
 
 async def _record_postings(providers: Providers, load_id: str, postings: list[LoadPosting]) -> Load:
@@ -352,6 +404,14 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             _tender_policy_args,
         ),
         ToolSpec("post_load", Capability.POST_LOAD, True, _make_post_load, _post_policy_args),
+        ToolSpec(
+            "update_posting",
+            Capability.UPDATE_POSTING,
+            True,
+            _make_update_posting,
+            _post_policy_args,
+        ),
+        ToolSpec("remove_postings", Capability.REMOVE_POSTING, True, _make_remove_postings),
         ToolSpec("search_loads", Capability.SEARCH_LOADS, False, _make_search_loads),
         ToolSpec("vet_carrier", Capability.CARRIER_VET, False, _make_vet_carrier),
         ToolSpec("send_message", Capability.SEND_MESSAGE, True, _make_send_message),

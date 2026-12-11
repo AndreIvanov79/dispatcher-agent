@@ -10,7 +10,6 @@ from decimal import Decimal
 from dispatch.domain import (
     LaneHistory,
     Load,
-    LoadStatus,
     MarketView,
     Miles,
     PriceRecommendation,
@@ -18,6 +17,7 @@ from dispatch.domain import (
     Stop,
 )
 from dispatch.domain.pricing import history_of, recommend, same_lane
+from dispatch.domain.status import BOOKED_OR_LATER
 from dispatch.ports.base import Capability, NotFoundError, Port, PortError
 from dispatch.ports.rates import MarketRate, lane_for_load
 from dispatch.ports.storage import LoadQuery, LoadRepository
@@ -25,18 +25,7 @@ from dispatch.registry import Providers
 
 log = logging.getLogger(__name__)
 
-# a carrier was booked: what we paid is a fact, not a target
-BOOKED = [
-    LoadStatus.BOOKED,
-    LoadStatus.DISPATCHED,
-    LoadStatus.AT_PICKUP,
-    LoadStatus.IN_TRANSIT,
-    LoadStatus.AT_DELIVERY,
-    LoadStatus.DELIVERED,
-    LoadStatus.POD_RECEIVED,
-    LoadStatus.INVOICED,
-    LoadStatus.PAID,
-]
+BOOKED = sorted(BOOKED_OR_LATER)  # what we paid is a fact, not a target
 HISTORY_LIMIT = 1000
 
 

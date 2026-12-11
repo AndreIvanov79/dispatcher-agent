@@ -37,6 +37,7 @@ class Capability(StrEnum):
     MAIL_SEND = "mail.send"
     # load boards
     POST_LOAD = "loadboard.post_load"
+    UPDATE_POSTING = "loadboard.update_posting"
     REMOVE_POSTING = "loadboard.remove_posting"
     SEARCH_LOADS = "loadboard.search_loads"
     SEARCH_TRUCKS = "loadboard.search_trucks"
