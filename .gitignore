@@ -26,6 +26,7 @@ dist/
 # Local data
 config/tenant.yaml
 data/
+!src/dispatch/geo/data/
 *.sqlite
 *.sqlite3
 *.db
