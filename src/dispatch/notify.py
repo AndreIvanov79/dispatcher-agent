@@ -11,9 +11,9 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from dispatch.adapters.messaging.telegram import Button, TelegramBot, escape
 from dispatch.adapters.storage.sheets_layout import EQUIPMENT_NAMES
@@ -55,6 +55,11 @@ class Notifier(Protocol):
 
     async def notice(self, text: str, load: Load | None = None) -> None: ...
 
+    async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
+        """A tender deadline reminder (HTML `text`), with a “Decide again” button when
+        the load's run waits for one."""
+        ...
+
 
 @dataclass
 class RecordingNotifier:
@@ -77,6 +82,11 @@ class RecordingNotifier:
     async def notice(self, text: str, load: Load | None = None) -> None:
         self.sent.append(("notice", text))
         log.info("notice: %s", text)
+
+    async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
+        self.sent.append(("deadline", {"load_id": load.id, "text": text,
+                                       "decide_again": decide_again}))  # fmt: skip
+        log.info("deadline: %s", text)
 
 
 # --- card text (Telegram HTML) -------------------------------------------------------
@@ -159,18 +169,53 @@ def _shipper_gets(load: Load, text: str) -> list[str]:
     return ["No reply goes out: tell the shipper yourself."]
 
 
-def _accept_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
-    if load is None:
-        return None
-    lines = [_trip(load)]
+PRICE_DECISIONS = {"accept": "accept", "decline": "decline", "review": "needs a look"}
+
+
+def price_lines(load: Load) -> list[str]:
+    """The price check in words (HTML): miles and $/mile, the expected carrier cost
+    against the market, the margin, the target and max buy, the recommendation."""
+    price = load.pricing
+    if price is None:
+        return []
+    head = [f"Tender pays {_money(price.sell_rate)}"] if price.sell_rate is not None else []
+    if price.miles is not None:
+        estimated = " (straight-line estimate)" if price.miles.estimated else ""
+        head.append(f"{price.miles.miles:,} mi{estimated}")
+        if (per_mile := price.per_mile(price.sell_rate)) is not None:
+            head.append(f"${per_mile}/mi")
+    cost = []
+    if price.expected_cost is not None:
+        market = price.market
+        seen = f" (market {_money(market.low)}–{_money(market.high)})" if market else ""
+        cost.append(f"Carrier ≈ {_money(price.expected_cost)}{seen}")
+    if price.margin is not None:
+        cost.append(f"margin ≈ {_money(price.margin)} ({price.margin_pct}%)")
+    lines = [" · ".join(head), " · ".join(cost)]
+    if price.target_buy is not None and price.max_buy is not None:
+        lines.append(f"Target buy {_money(price.target_buy)} · max buy {_money(price.max_buy)}")
+    advice = f"💡 Price check: {PRICE_DECISIONS[price.decision]}"
+    lines.append(advice + (": " + "; ".join(price.reasons) if price.reasons else ""))
+    return [escape(line) for line in lines if line]
+
+
+def _money_lines(load: Load) -> list[str]:
+    """The price check, or for a load priced before there was one, its rates."""
+    if load.pricing is not None:
+        return price_lines(load)
     pays, carrier = _tender_pays(load), load.rates.buy_rate
     money = [f"Tender pays {_money(pays)}"] if pays is not None else []
     if carrier is not None:
         money.append(f"market carrier rate {_money(carrier)}")
         if pays is not None:
             money.append(f"margin ≈ {_money(pays - carrier)}")
-    if money:
-        lines.append(escape(" · ".join(money)))
+    return [escape(" · ".join(money))] if money else []
+
+
+def _accept_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    if load is None:
+        return None
+    lines = [_trip(load), *_money_lines(load)]
     lines += _shipper_gets(load, accept_text(load, args.get("note")))
     return f"Accept tender {load.refs.shipment_id or load.id}?", lines
 
@@ -178,9 +223,7 @@ def _accept_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> C
 def _decline_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
     if load is None:
         return None
-    lines = [_trip(load)]
-    if (pays := _tender_pays(load)) is not None:
-        lines.append(escape(f"Tender pays {_money(pays)}"))
+    lines = [_trip(load), *_money_lines(load)]
     lines += _shipper_gets(load, decline_text(load, str(args.get("reason") or "")))
     return f"Decline tender {load.refs.shipment_id or load.id}?", lines
 
@@ -201,6 +244,12 @@ def _post_card(args: dict[str, Any], load: Load | None, boards: Sequence[str]) -
             money.append(f"margin {_money(pays - offered)}")
     if money:
         lines.append(escape(" · ".join(money)))
+    price = load.pricing
+    if price is not None and price.target_buy is not None and price.max_buy is not None:
+        check = f"Price check: target {_money(price.target_buy)} · max buy {_money(price.max_buy)}"
+        lines.append(escape(check))
+        if offered is not None and offered > price.max_buy:
+            lines.append("⚠️ The offer is above the max buy.")
     if comments := args.get("comments"):
         lines.append(f"For carriers: <i>{escape(str(comments))}</i>")
     return f"Post load {load.refs.shipment_id or load.id} to {where}?", lines
@@ -240,6 +289,42 @@ def approval_card(approval: ApprovalRequest, load: Load | None, boards: Sequence
 
 def decided_card(text: str, decision: str, who: str) -> str:
     return f"{text}\n\n{DECIDED.get(decision, decision)} by {escape(who)}"
+
+
+# Where an undecided tender stands, for its deadline reminder
+RunState = Literal["card", "again", "stopped", "none"]
+RUN_HINTS: dict[RunState, str] = {
+    "card": "The card to accept or decline it is waiting for an answer.",
+    "again": "Nobody has decided it: “Decide again” has the desk look at it with a fresh price.",
+    "stopped": "Its run stopped on an error: it needs a person.",
+    "none": "It has not reached the shipper desk yet.",
+}
+AGAIN_BUTTON = "🔁 Decide again"
+
+
+def _left(delta: timedelta) -> str:
+    minutes = max(0, round(delta.total_seconds() / 60))
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
+def deadline_card(load: Load, now: datetime, *, overdue: bool, run: RunState) -> str:
+    """The reminder before an undecided tender is due, or the notice that it is past due."""
+    name = escape(load.refs.shipment_id or load.id)
+    due = load.response_required_by
+    if overdue:
+        lines = [f"⌛ <b>Tender {name}: the response deadline passed</b>",
+                 escape(f"It was due {_when(due)}. Nothing was declined automatically: "
+                        "if it is still open, answer the shipper yourself.")]  # fmt: skip
+    else:
+        left = _left(due - now) if due else "?"
+        lines = [f"⏰ <b>Tender {name}: respond by {escape(_when(due))}</b> (in {left})"]
+    lines.append(_trip(load))
+    lines += price_lines(load)[-1:]  # the recommendation
+    if load.assigned_dispatcher:
+        lines.append(f"👤 {escape(load.assigned_dispatcher)}")
+    lines.append(escape(RUN_HINTS[run]))
+    return "\n".join(lines)
 
 
 # --- Telegram ------------------------------------------------------------------------
@@ -304,3 +389,11 @@ class TelegramNotifier:
             log.warning("no Telegram chat for a notice: %s", text)
             return
         await self.bot.send_message(chat, escape(text))
+
+    async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
+        chat = self._chat(load)
+        if chat is None:
+            log.warning("no Telegram chat for the deadline of load %s", load.id)
+            return
+        buttons = [[(AGAIN_BUTTON, f"again:{load.id}")]] if decide_again else None
+        await self.bot.send_message(chat, text, buttons=buttons)

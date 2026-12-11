@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from dispatch.domain.pricing import PriceRecommendation
 from dispatch.domain.status import LoadStatus
 
 
@@ -162,6 +163,7 @@ class Load(_Model):
     weight_lbs: int | None = Field(default=None, ge=0)
     stops: list[Stop] = Field(default_factory=list)
     rates: Rates = Field(default_factory=Rates)
+    pricing: PriceRecommendation | None = None  # the latest price check (brokered)
     response_required_by: AwareDatetime | None = None
     assigned_dispatcher: str | None = None
     source: SourceRef | None = None

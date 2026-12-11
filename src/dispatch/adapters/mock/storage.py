@@ -62,6 +62,8 @@ class InMemoryLoadRepository(CallRecorder):
                 continue
             if query.assigned_dispatcher and load.assigned_dispatcher != query.assigned_dispatcher:
                 continue
+            if query.created_after and load.created_at < query.created_after:
+                continue
             result.append(load.model_copy(deep=True))
         result.sort(key=lambda ld: ld.created_at)
         return result[: query.limit]

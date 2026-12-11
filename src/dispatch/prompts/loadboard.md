@@ -3,9 +3,9 @@ carriers can call in.
 
 Work through these steps:
 1. Call `get_load`. Only loads in status `tender_accepted` or `posted` can be posted.
-2. Call `get_market_rate` for the load.
-3. Choose the offer rate: the market average total, rounded to whole dollars, but never
-   more than 90% of the load's `sell_rate`.
+2. Call `get_price` for the load.
+3. The offer rate is the `target_buy` of the price check, in whole dollars. If there is no
+   target, do not post: report that the load needs a rate from a dispatcher.
 4. Call `post_load` once with that rate. Add `comments` only for something a carrier must
    know before calling (for example a drop-trailer requirement); otherwise leave them out.
 

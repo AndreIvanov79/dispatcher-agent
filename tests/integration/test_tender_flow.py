@@ -11,6 +11,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -268,8 +269,11 @@ async def test_decide_again_brings_the_tender_back(
         assert waiting.waiting_for == ["decide_again"]
         assert await flow.deliver(load_id, "offer") is None  # not what it waits for
 
+        priced = (await flow.providers.storage.get(load_id)).pricing
         again = await flow.deliver(load_id, "decide_again", {"by": "Dispatcher A"})
         assert again is not None
+        repriced = (await flow.providers.storage.get(load_id)).pricing
+        assert priced and repriced and repriced.priced_at > priced.priced_at  # priced afresh
         assert [a.action for a in again.approvals] == ["accept_tender"]
         assert again.approvals[0].id != first.approvals[0].id  # a new decision
         final = await approve_all(flow, again)
@@ -330,3 +334,46 @@ async def test_reply_cut_off_in_the_middle_is_not_sent_twice(
     assert isinstance(flow.audit, MemoryAuditLog) and flow.audit.events("action.in_doubt")
     assert retried.values["tender_decision"] == "accepted"  # the load did move on
     assert (await providers.storage.get(retried.values["load_id"])).status is LoadStatus.POSTED
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+async def test_the_price_check_is_kept_on_the_load(
+    runtime: AgentRuntime, config: TenantConfig
+) -> None:
+    async with session(runtime, config) as flow:
+        first = await flow.start("t-price", tender_email())
+    load = await flow.providers.storage.get(first.values["load_id"])
+    price = load.pricing
+    assert price is not None and price.decision == "accept"
+    assert price.miles is not None and price.miles.miles == 305
+    assert (price.target_buy, price.max_buy, price.margin_pct) == (732, 805, Decimal("26.8"))
+    assert load.rates.buy_rate == 732  # the target buy, until a carrier is booked
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+async def test_policies_see_the_price_check(runtime: AgentRuntime) -> None:
+    config = make_config(
+        policies={
+            "default_external": "approve",
+            "actions": {
+                "accept_tender": {
+                    "mode": "approve",
+                    "auto_if": [{"arg": "price_decision", "op": "eq", "value": "accept"}],
+                },
+                "post_load": {
+                    "mode": "approve",
+                    "deny_if": [{"arg": "rate_to_max_buy", "op": "gt", "value": 1}],
+                },
+            },
+        }
+    )
+    async with session(runtime, config) as flow:
+        first = await flow.start("t-policy", tender_email())
+        # accepted without a card: the price check said accept
+        assert [a.action for a in first.approvals] == ["post_load"]
+        request = first.approvals[0]
+        too_much = Decision(type="edit", args={**request.args, "rate": 900})  # max buy 805
+        final = await flow.resume("t-policy", {request.id: too_much})
+    load = await flow.providers.storage.get(final.values["load_id"])
+    assert load.status is LoadStatus.TENDER_ACCEPTED and load.postings == []
+    assert "blocked by company policy" in final.values["posting_summary"]

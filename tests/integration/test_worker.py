@@ -441,3 +441,83 @@ async def test_events_for_a_finished_run_are_dropped(world: World) -> None:
     world.db.add_event("test", "ld_unknown", "offer", {"mc": "123456"})
     assert await world.worker.events_pass() == 0
     assert world.db.pending_events("test") == []
+
+
+# --- tender deadlines ------------------------------------------------------------------
+
+
+async def due_in(world: World, minutes: float, *, arrived_hours_ago: float = 3) -> Load:
+    """The stored tender, now due `minutes` from now, received some hours before."""
+    (load,) = await loads_of(world)
+    now = datetime.now(UTC)
+    changed = load.model_copy(
+        update={
+            "response_required_by": now + timedelta(minutes=minutes),
+            "created_at": now - timedelta(hours=arrived_hours_ago),
+        }
+    )
+    storage = world.worker.flow.providers.storage
+    return await storage.upsert(changed, expected_version=load.version)
+
+
+async def test_an_undecided_tender_is_reminded_once_then_flagged_once(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()  # the card to accept it is waiting
+    await due_in(world, 30)
+    now = datetime.now(UTC)
+    assert await world.worker.deadline_pass(now) == 1
+    assert await world.worker.deadline_pass(now + timedelta(minutes=5)) == 0
+    reminder = tg.sent("sendMessage")[-1]
+    text = str(reminder["text"])
+    assert reminder["chat_id"] == "1001"  # Anna's load
+    assert text.startswith("⏰ <b>Tender 30100001: respond by") and "(in 30 min)" in text
+    assert "💡 Price check: accept: margin 26.8%" in text
+    assert "The card to accept or decline it is waiting for an answer." in text
+    assert tg.buttons(reminder) == []  # the card itself is the way to answer
+
+    assert await world.worker.deadline_pass(now + timedelta(minutes=31)) == 1
+    assert await world.worker.deadline_pass(now + timedelta(minutes=40)) == 0
+    overdue = str(tg.sent("sendMessage")[-1]["text"])
+    assert overdue.startswith("⌛ <b>Tender 30100001: the response deadline passed</b>")
+    assert "Nothing was declined automatically" in overdue
+    (load,) = await loads_of(world)
+    assert load.status.value == "priced"  # still undecided: nothing happened by itself
+
+    await due_in(world, 50)  # the shipper moved the deadline: reminded anew
+    assert await world.worker.deadline_pass() == 1
+
+
+async def test_decide_again_from_the_reminder(world: World) -> None:
+    tg = world.telegram
+    await world.worker.poll_mail_once()
+    (desk,) = cards_sent(tg)
+    tg.press(ANNA, dict(tg.buttons(desk))["❌ Reject"], desk)
+    await world.worker.poll_telegram_once()
+    load = await due_in(world, 45)
+    assert await world.worker.deadline_pass() == 1
+    reminder = tg.sent("sendMessage")[-1]
+    assert "Nobody has decided it" in str(reminder["text"])
+    assert tg.buttons(reminder) == [("🔁 Decide again", f"again:{load.id}")]
+
+    tg.press(STRANGER, f"again:{load.id}", reminder)
+    await world.worker.poll_telegram_once()
+    assert tg.sent("answerCallbackQuery")[-1]["text"] == "You are not on the dispatcher list"
+    tg.press(BORIS, f"again:{load.id}", reminder)
+    tg.press(BORIS, f"again:{load.id}", reminder)  # pressed twice
+    await world.worker.poll_telegram_once()
+    assert "Asked to decide again by Boris" in str(tg.sent("editMessageText")[-1]["text"])
+    assert tg.sent("answerCallbackQuery")[-1]["text"] == "Already asked"
+
+    assert await world.worker.events_pass() == 1
+    desk_cards = [c for c in cards_sent(tg) if "Accept tender" in str(c["text"])]
+    assert len(desk_cards) == 2  # the desk decided afresh: a new card
+
+
+async def test_no_deadline_notice_for_a_tender_that_came_in_late_or_long_ago(
+    world: World,
+) -> None:
+    await world.worker.poll_mail_once()
+    await due_in(world, 30, arrived_hours_ago=0)  # came in with 30 min left
+    assert await world.worker.deadline_pass() == 0
+    await due_in(world, -60 * 48)  # due two days ago: an old load, not news
+    assert await world.worker.deadline_pass() == 0

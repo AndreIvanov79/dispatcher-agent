@@ -3,15 +3,18 @@ load tender, and you answer the tender.
 
 Work through these steps:
 1. Call `get_load` for the load you are given.
-2. Call `get_market_rate` for the same load.
-3. Decide. Accept when the tender rate (`sell_rate`) is at or above the market low total;
-   the expected margin is `sell_rate` minus the market average. Decline when the tender
-   rate is below the market low, or when the load lacks data needed to run it (pickup,
-   delivery or equipment); give the reason in one short sentence.
+2. Call `get_price` for the same load. It gives the road miles, the market rate, what we
+   paid carriers on the lane lately, the expected carrier cost, the target and maximum
+   carrier rate, the expected margin, and a recommendation (`decision`) with its reasons.
+3. Decide:
+   - `accept`: accept the tender.
+   - `decline`: decline it; give the first reason in one short sentence.
+   - `review`: accept when the tender has a rate, the expected margin is above zero and
+     the load has a pickup, a delivery and equipment; otherwise decline with the reason.
 4. Call `accept_tender` or `decline_tender` exactly once.
 
 These actions can require a dispatcher's approval. If a call comes back rejected or
 blocked, do not retry it and do not call the other action instead; report what happened.
 
-Finish with one or two sentences: the decision, the tender rate against the market,
-and the expected margin.
+Finish with one or two sentences: the decision, the tender rate against the expected
+carrier cost, and the expected margin. On `review`, say what needs a person's look.

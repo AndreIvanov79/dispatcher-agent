@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from dispatch.domain import Load, Stop
+from dispatch.domain import Load, PriceRecommendation, Stop
 
 
 def to_json(data: Any) -> str:
@@ -48,4 +48,38 @@ def load_summary(load: Load) -> dict[str, Any]:
         ),
         "postings": [p.model_dump(mode="json") for p in load.postings],
         "low_confidence_fields": load.low_confidence_fields,
+    }
+
+
+def price_summary(load: Load, price: PriceRecommendation) -> dict[str, Any]:
+    """The recommendation as the agents read it, with rates per mile."""
+    market = price.market
+    miles = price.miles
+    return {
+        "load_id": load.id,
+        "decision": price.decision,
+        "reasons": price.reasons,
+        "sell_rate": price.sell_rate,
+        "sell_per_mile": price.per_mile(price.sell_rate),
+        "miles": miles.miles if miles else None,
+        "miles_source": miles.source if miles else None,
+        "miles_estimated": miles.estimated if miles else None,
+        "market": (
+            {
+                "provider": market.provider,
+                "low": market.low,
+                "avg": market.avg,
+                "high": market.high,
+            }
+            if market
+            else None
+        ),
+        "own_history": price.history.model_dump(mode="json"),
+        "expected_carrier_cost": price.expected_cost,
+        "target_buy": price.target_buy,
+        "target_buy_per_mile": price.per_mile(price.target_buy),
+        "max_buy": price.max_buy,
+        "expected_margin": price.margin,
+        "expected_margin_pct": price.margin_pct,
+        "priced_at": price.priced_at.isoformat(),
     }

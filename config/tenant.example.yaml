@@ -58,17 +58,45 @@ providers:
 
 # Who may do what. Modes: auto | approve | deny.
 # Rules compare tool arguments: ops eq ne lt lte gt gte in not_in exists missing.
+# Besides the arguments, some actions give policies facts the model cannot change:
+#   accept_tender, decline_tender: price_decision (accept | decline | review), margin_pct
+#   post_load: rate_to_target, rate_to_max_buy (the offered rate ÷ the price check's
+#              target or max buy; 1.0 = equal)
 policies:
   default_external: approve   # anything that leaves the system needs a dispatcher at first
   default_internal: auto
   actions:
-    accept_tender: {mode: approve}
+    accept_tender:
+      mode: approve
+      # accept without asking when the price check says so and the margin is healthy:
+      # auto_if:
+      #   - {arg: price_decision, op: eq, value: accept}
+      #   - {arg: margin_pct, op: gte, value: 20}
     decline_tender: {mode: approve}
     post_load:
       mode: approve
       deny_if:
         - {arg: rate, op: gt, value: 10000}   # sanity cap against a runaway rate
+        # never offer carriers more than the price check's max buy:
+        # - {arg: rate_to_max_buy, op: gt, value: 1}
     send_message: {mode: approve}
+
+# Price check of every brokered tender (no model; see src/dispatch/domain/pricing.py).
+# Expected carrier cost = the market average (blended with our own median once we
+# booked the lane `min_history` times in `history_days`). Margins are % of what the
+# shipper pays. The numbers below are placeholders: set your own.
+pricing:
+  target_margin_pct: 15     # accept at or above this margin at the expected cost
+  min_margin_pct: 8         # decline when even the market low leaves less than this
+  max_over_target_pct: 10   # max buy = target buy + 10%, never past the minimum margin
+  history_days: 90
+  min_history: 3
+
+# Tender response deadlines: one reminder this long before an undecided tender is due
+# (with a "Decide again" button when nobody decided it) and one notice when it is past
+# due. Nothing is ever declined automatically.
+deadlines:
+  remind_before_minutes: 60
 
 # Which mail the worker reads (flags on `worker` and `mail check` override this:
 # --label NAME | --all-mail, --scan new|recent, --days N).

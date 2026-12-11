@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import zlib
 from typing import Any, ClassVar
 
@@ -13,9 +14,17 @@ KNOWN_MILES: dict[frozenset[str], int] = {
 }
 
 
+_ZIP = re.compile(r"\s+\d{5}(?:-\d{4})?$")
+
+
+def _place(text: str) -> str:
+    """'Taunton, MA 02780' and 'Taunton, MA' are the same place here."""
+    return _ZIP.sub("", text.lower().strip())
+
+
 def mock_miles(origin: str, destination: str) -> int:
     """Deterministic pseudo-distance: known pairs, otherwise a stable hash."""
-    key = frozenset({origin.lower().strip(), destination.lower().strip()})
+    key = frozenset({_place(origin), _place(destination)})
     if key in KNOWN_MILES:
         return KNOWN_MILES[key]
     return 150 + zlib.crc32("|".join(sorted(key)).encode()) % 1200

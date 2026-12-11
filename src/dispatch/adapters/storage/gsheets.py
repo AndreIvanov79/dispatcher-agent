@@ -181,6 +181,8 @@ class GoogleSheetsLoadRepository:
                 and load.assigned_dispatcher != query.assigned_dispatcher
             ):
                 continue
+            if query.created_after is not None and load.created_at < query.created_after:
+                continue
             result.append(load)
         result.sort(key=lambda ld: (ld.created_at, ld.id))
         return result[: query.limit]

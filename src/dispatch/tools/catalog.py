@@ -3,27 +3,28 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import Field
 
 from dispatch.config import TenantConfig
 from dispatch.domain import EquipmentType, Load, LoadPosting, LoadStatus, transition
 from dispatch.infra.idempotency import Outbox
-from dispatch.ports.base import Capability, ConflictError
+from dispatch.ports.base import Capability, ConflictError, NotFoundError
 from dispatch.ports.base import Port as P
 from dispatch.ports.loadboard import PostingRequest, SearchCriteria
 from dispatch.ports.mail import OutgoingMail
 from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
+from dispatch.pricing import price_load
 from dispatch.registry import Providers
 from dispatch.tools.base import PolicyArgsFn, Tool, ToolFn, make_tool
 from dispatch.tools.replies import accept_text, decline_text
-from dispatch.tools.summaries import load_summary, to_json
+from dispatch.tools.summaries import load_summary, price_summary, to_json
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +72,69 @@ def _make_get_market_rate(env: ToolEnv) -> ToolFn:
         return to_json((await rates.get_market_rate(lane_for_load(load))).model_dump(mode="json"))
 
     return get_market_rate
+
+
+def _make_get_price(env: ToolEnv) -> ToolFn:
+    providers, config = env.providers, env.config
+
+    async def get_price(load_id: LoadId) -> str:
+        """Return the price check of a brokered load: road miles, the market low, average
+        and high, what we paid carriers on the lane lately, the expected carrier cost, the
+        target and maximum carrier rate, the expected margin, and a recommendation
+        (accept, decline or review) with its reasons."""
+        load = await providers.storage.get(load_id)
+        price = load.pricing or await price_load(providers, config.pricing, load)
+        return to_json(price_summary(load, price))
+
+    return get_price
+
+
+def _load_id_of(args: Mapping[str, Any]) -> str | None:
+    value = args.get("load_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _tender_policy_args(env: ToolEnv) -> PolicyArgsFn:
+    """`price_decision` and `margin_pct` of the load's price check, so a policy can,
+    say, accept by itself what the price check recommends."""
+
+    async def fields(args: Mapping[str, Any]) -> dict[str, Any]:
+        load_id = _load_id_of(args)
+        try:
+            price = (await env.providers.storage.get(load_id)).pricing if load_id else None
+        except NotFoundError:
+            return {}
+        if price is None:
+            return {}
+        margin = float(price.margin_pct) if price.margin_pct is not None else None
+        return {"price_decision": price.decision, "margin_pct": margin}
+
+    return fields
+
+
+def _post_policy_args(env: ToolEnv) -> PolicyArgsFn:
+    """The offered rate against the price check: `rate_to_target` and
+    `rate_to_max_buy` (1.0 = equal), e.g. to deny posting above the max buy."""
+
+    async def fields(args: Mapping[str, Any]) -> dict[str, Any]:
+        load_id = _load_id_of(args)
+        try:
+            price = (await env.providers.storage.get(load_id)).pricing if load_id else None
+            rate = Decimal(str(args.get("rate")))
+        except (NotFoundError, ArithmeticError):
+            return {}
+        if price is None:
+            return {}
+        found: dict[str, Any] = {}
+        for name, base in (
+            ("rate_to_target", price.target_buy),
+            ("rate_to_max_buy", price.max_buy),
+        ):
+            if base:
+                found[name] = round(float(rate / base), 3)
+        return found
+
+    return fields
 
 
 async def _reply_to_tender(
@@ -276,9 +340,18 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     for spec in (
         ToolSpec("get_load", Capability.LOADS_READ, False, _make_get_load),
         ToolSpec("get_market_rate", Capability.MARKET_RATE, False, _make_get_market_rate),
-        ToolSpec("accept_tender", Capability.LOADS_WRITE, True, _make_accept_tender),
-        ToolSpec("decline_tender", Capability.LOADS_WRITE, True, _make_decline_tender),
-        ToolSpec("post_load", Capability.POST_LOAD, True, _make_post_load),
+        ToolSpec("get_price", Capability.LOADS_READ, False, _make_get_price),
+        ToolSpec(
+            "accept_tender", Capability.LOADS_WRITE, True, _make_accept_tender, _tender_policy_args
+        ),
+        ToolSpec(
+            "decline_tender",
+            Capability.LOADS_WRITE,
+            True,
+            _make_decline_tender,
+            _tender_policy_args,
+        ),
+        ToolSpec("post_load", Capability.POST_LOAD, True, _make_post_load, _post_policy_args),
         ToolSpec("search_loads", Capability.SEARCH_LOADS, False, _make_search_loads),
         ToolSpec("vet_carrier", Capability.CARRIER_VET, False, _make_vet_carrier),
         ToolSpec("send_message", Capability.SEND_MESSAGE, True, _make_send_message),

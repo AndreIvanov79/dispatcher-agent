@@ -1,7 +1,7 @@
 """Inbound tender flow, the parts that do not depend on the agent runtime.
 
-    email → extract → (brokered tender?) → price → shipper_desk agent
-          → (accepted?) → loadboard agent → done
+    email → extract → (brokered tender?) → the load's own run (lifecycle_graph):
+    price → shipper_desk agent → (accepted?) → loadboard agent → wait for offers
 
 Deterministic steps live here. `tender_graph` wires them into one LangGraph graph;
 the agent runtimes differ only in how an agent talks to its model.
@@ -25,10 +25,9 @@ from dispatch.extraction.attachments import (
     reads_images,
     render_message,
 )
-from dispatch.ports.base import Capability, Port
 from dispatch.ports.mail import MailMessage
-from dispatch.ports.rates import lane_for_load
 from dispatch.ports.storage import LoadQuery
+from dispatch.pricing import price_load
 from dispatch.registry import Providers
 
 if TYPE_CHECKING:
@@ -50,9 +49,9 @@ class AgentSpec:
 SHIPPER_DESK = AgentSpec(
     "shipper_desk",
     "shipper_desk",
-    ("get_load", "get_market_rate", "accept_tender", "decline_tender"),
+    ("get_load", "get_price", "accept_tender", "decline_tender"),
 )
-LOADBOARD = AgentSpec("loadboard", "loadboard", ("get_load", "get_market_rate", "post_load"))
+LOADBOARD = AgentSpec("loadboard", "loadboard", ("get_load", "get_price", "post_load"))
 EXTRACTION_MAX_MODEL_CALLS = 3
 
 
@@ -141,17 +140,21 @@ async def is_open_tender(ctx: TenderContext, load_id: str) -> bool:
 
 
 async def price(ctx: TenderContext, load_id: str) -> None:
-    """Target buy rate = market average for the lane."""
+    """The price recommendation (see domain.pricing), kept on the load; its target buy
+    becomes the load's buy rate. A parsed tender becomes priced; an undecided one asked
+    to decide again is priced afresh (the market moves)."""
     repo = ctx.providers.storage
     load = await repo.get(load_id)
-    if load.status is not LoadStatus.PARSED:
+    if load.status not in (LoadStatus.PARSED, LoadStatus.PRICED):
         return
-    rates = ctx.providers.first(Port.RATES, Capability.MARKET_RATE)
-    market = await rates.get_market_rate(lane_for_load(load))
-    priced = load.model_copy(
-        update={"rates": load.rates.model_copy(update={"buy_rate": market.total_avg})}
-    )
-    await repo.upsert(transition(priced, LoadStatus.PRICED), expected_version=load.version)
+    recommendation = await price_load(ctx.providers, ctx.config.pricing, load)
+    rates = load.rates
+    if recommendation.target_buy is not None:
+        rates = rates.model_copy(update={"buy_rate": recommendation.target_buy})
+    priced = load.model_copy(update={"pricing": recommendation, "rates": rates})
+    if priced.status is LoadStatus.PARSED:
+        priced = transition(priced, LoadStatus.PRICED)
+    await repo.upsert(priced, expected_version=load.version)
 
 
 async def tender_decision(ctx: TenderContext, load_id: str) -> TenderDecision:

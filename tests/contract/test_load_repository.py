@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,21 @@ async def test_find_filters(repository: LoadRepository) -> None:
     parsed = await repository.find(LoadQuery(statuses=[LoadStatus.PARSED]))
     assert [x.refs.shipment_id for x in parsed] == ["B"]
     assert len(await repository.find(LoadQuery(limit=1))) == 1
+
+
+async def test_find_recent_loads(repository: LoadRepository) -> None:
+    now = datetime.now(UTC)
+    old = _load("OLD").model_copy(update={"created_at": now - timedelta(days=100)})
+    # another zone, same moment: compared as a moment, not as text
+    recent = _load("NEW").model_copy(
+        update={"created_at": (now - timedelta(days=2)).astimezone(timezone(timedelta(hours=-5)))}
+    )
+    await repository.upsert(old)
+    await repository.upsert(recent)
+    found = await repository.find(LoadQuery(created_after=now - timedelta(days=90)))
+    assert [x.refs.shipment_id for x in found] == ["NEW"]
+    edge = await repository.find(LoadQuery(created_after=recent.created_at))
+    assert [x.refs.shipment_id for x in edge] == ["NEW"]
 
 
 async def test_returned_objects_are_copies(repository: LoadRepository) -> None:

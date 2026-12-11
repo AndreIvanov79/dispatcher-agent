@@ -22,6 +22,14 @@ from dispatch.domain.models import (
     VettingReport,
     VettingVerdict,
 )
+from dispatch.domain.pricing import (
+    LaneHistory,
+    MarketView,
+    Miles,
+    PriceDecision,
+    PriceRecommendation,
+    PricingSettings,
+)
 from dispatch.domain.status import InvalidTransitionError, LoadStatus, can_transition, transition
 
 __all__ = [
@@ -34,11 +42,17 @@ __all__ = [
     "EquipmentType",
     "Facility",
     "InvalidTransitionError",
+    "LaneHistory",
     "Load",
     "LoadPosting",
     "LoadRefs",
     "LoadStatus",
+    "MarketView",
+    "Miles",
     "Offer",
+    "PriceDecision",
+    "PriceRecommendation",
+    "PricingSettings",
     "Rates",
     "SourceRef",
     "Stop",

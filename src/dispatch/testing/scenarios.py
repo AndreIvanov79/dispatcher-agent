@@ -53,16 +53,18 @@ def _load_id(turns: list[Turn]) -> str:
     raise ValueError("no load id in the conversation")
 
 
-def _result(turns: list[Turn], name: str) -> dict[str, Any]:
-    turn = next(t for t in reversed(turns) if t.kind == "tool_result" and t.name == name)
-    data: dict[str, Any] = json.loads(turn.text)
-    return data
-
-
 def _finish(last: Turn, ok: str, failed: str) -> Reply:
     if last.is_error:
         return Reply(f"{failed}: {last.text}")
     return Reply(ok.format(name=last.name, content=last.text))
+
+
+def _takes(price: dict[str, Any]) -> bool:
+    """The shipper desk prompt's rule: accept, or review with a positive margin."""
+    if price["decision"] == "accept":
+        return True
+    margin = price.get("expected_margin")
+    return price["decision"] == "review" and margin is not None and Decimal(str(margin)) > 0
 
 
 def shipper_desk(turns: list[Turn]) -> Action:
@@ -70,12 +72,13 @@ def shipper_desk(turns: list[Turn]) -> Action:
     if last.kind == "user":
         return CallTool("get_load", {"load_id": load_id})
     if last.kind == "tool_result" and last.name == "get_load" and not last.is_error:
-        return CallTool("get_market_rate", {"load_id": load_id})
-    if last.kind == "tool_result" and last.name == "get_market_rate" and not last.is_error:
-        sell = Decimal(str(_result(turns, "get_load")["rates"]["sell_rate"] or 0))
-        if sell >= Decimal(str(json.loads(last.text)["total_low"])):
+        return CallTool("get_price", {"load_id": load_id})
+    if last.kind == "tool_result" and last.name == "get_price" and not last.is_error:
+        price = json.loads(last.text)
+        if _takes(price):
             return CallTool("accept_tender", {"load_id": load_id})
-        return CallTool("decline_tender", {"load_id": load_id, "reason": "rate below market"})
+        reason = (price["reasons"] or ["rate below market"])[0]
+        return CallTool("decline_tender", {"load_id": load_id, "reason": reason})
     if last.kind == "tool_result":
         return _finish(last, "Done: {name}.", "Not done")
     raise ValueError(f"unexpected turn {last.kind}")
@@ -86,11 +89,12 @@ def loadboard(turns: list[Turn]) -> Action:
     if last.kind == "user":
         return CallTool("get_load", {"load_id": load_id})
     if last.kind == "tool_result" and last.name == "get_load" and not last.is_error:
-        return CallTool("get_market_rate", {"load_id": load_id})
-    if last.kind == "tool_result" and last.name == "get_market_rate" and not last.is_error:
-        cap = Decimal(str(_result(turns, "get_load")["rates"]["sell_rate"] or 0)) * Decimal("0.9")
-        avg = Decimal(str(json.loads(last.text)["total_avg"]))
-        rate = min(avg, cap).quantize(Decimal("1"), ROUND_HALF_UP)
+        return CallTool("get_price", {"load_id": load_id})
+    if last.kind == "tool_result" and last.name == "get_price" and not last.is_error:
+        target = json.loads(last.text)["target_buy"]
+        if target is None:
+            return Reply("Not posted: the load needs a rate from a dispatcher.")
+        rate = Decimal(str(target)).quantize(Decimal("1"), ROUND_HALF_UP)
         return CallTool("post_load", {"load_id": load_id, "rate": float(rate)})
     if last.kind == "tool_result":
         return _finish(last, "Posted: {content}", "Not posted")

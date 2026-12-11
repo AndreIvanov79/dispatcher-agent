@@ -2,7 +2,7 @@
 
     price → shipper_desk ─(accepted)→ loadboard ─(posted)→ wait: offer ⟲
                          ├─(declined)→ END    └─(not posted)→ wait: post_again → loadboard
-                         └─(no decision)→ wait: decide_again → shipper_desk
+                         └─(no decision)→ wait: decide_again → price (afresh)
 
 It starts when an email brings a brokered tender (the inbound graph hands over) and
 can last days. A `wait` step pauses on `interrupt()` until the worker delivers an
@@ -103,7 +103,7 @@ def build_lifecycle(
         after_desk,
         ["loadboard", "wait_decision", END],
     )
-    graph.add_edge("wait_decision", "shipper_desk")
+    graph.add_edge("wait_decision", "price")  # deciding later: the market moved
     steps.add(
         graph,
         AgentStep(tender.LOADBOARD, tender.post_task, finish_post),

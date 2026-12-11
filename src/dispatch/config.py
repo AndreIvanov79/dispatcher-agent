@@ -18,6 +18,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dispatch.domain.pricing import PricingSettings
 from dispatch.policies import PolicySet
 from dispatch.ports.base import Port
 from dispatch.runtime_langchain.providers import find_preset, split_model
@@ -204,6 +205,17 @@ class InboxSettings(BaseModel):
     check_minutes: float = Field(default=60, gt=0)
 
 
+class DeadlineSettings(BaseModel):
+    """Tender response deadlines (`response_required_by`). The worker reminds the
+    load's dispatcher once before an undecided tender is due, and says once when it is
+    past due. It never declines a tender by itself."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    remind_before_minutes: float = Field(default=60, gt=0)
+    check_seconds: float = Field(default=60, gt=0, description="How often the worker looks")
+
+
 DISPATCHERS_ENV = "DISPATCHERS"
 
 
@@ -236,6 +248,8 @@ class TenantConfig(BaseModel):
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
     ocr: OcrSettings = Field(default_factory=OcrSettings)
     inbox: InboxSettings = Field(default_factory=InboxSettings)
+    pricing: PricingSettings = Field(default_factory=PricingSettings)
+    deadlines: DeadlineSettings = Field(default_factory=DeadlineSettings)
     # New loads are assigned round-robin among the active dispatchers. Who they are
     # (names and Telegram ids) is the deployment's data: it comes from .env
     # (DISPATCHERS), never from the YAML; see from_yaml.

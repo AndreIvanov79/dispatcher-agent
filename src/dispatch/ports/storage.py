@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from dispatch.domain import Carrier, Load, LoadStatus
 from dispatch.ports.base import Provider
@@ -15,6 +15,9 @@ class LoadQuery(BaseModel):
     shipment_id: str | None = None
     source_message_id: str | None = None
     assigned_dispatcher: str | None = None
+    created_after: AwareDatetime | None = Field(
+        default=None, description="Only loads created at or after this moment"
+    )
     limit: int = 100
 
 

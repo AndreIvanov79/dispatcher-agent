@@ -70,7 +70,7 @@ async def test_tools_stream_eagerly_with_closed_schemas() -> None:
     desk = api.requests_for("shipper_desk")[0]
     assert [t["name"] for t in desk["tools"]] == [
         "get_load",
-        "get_market_rate",
+        "get_price",
         "accept_tender",
         "decline_tender",
     ]

@@ -10,6 +10,7 @@ Registered as `sqlite` (option `path`) and `postgres` (option `url` or `url_env`
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC
 from typing import Any, ClassVar
 
 from sqlalchemy import (
@@ -134,6 +135,8 @@ class SqlLoadRepository:
             stmt = stmt.where(loads.c.source_message_id == query.source_message_id)
         if query.assigned_dispatcher is not None:
             stmt = stmt.where(loads.c.assigned_dispatcher == query.assigned_dispatcher)
+        if query.created_after is not None:  # stored as ISO text in UTC: compares as text
+            stmt = stmt.where(loads.c.created_at >= query.created_after.astimezone(UTC).isoformat())
         stmt = stmt.order_by(loads.c.created_at, loads.c.id).limit(query.limit)
         with self.engine.connect() as conn:
             return [Load.model_validate_json(d) for d in conn.execute(stmt).scalars()]
@@ -148,7 +151,7 @@ class SqlLoadRepository:
             "source_message_id": load.source.message_id if load.source else None,
             "assigned_dispatcher": load.assigned_dispatcher,
             "version": load.version,
-            "created_at": load.created_at.isoformat(),
+            "created_at": load.created_at.astimezone(UTC).isoformat(),
             "updated_at": load.updated_at.isoformat(),
             "data": load.model_dump_json(),
         }

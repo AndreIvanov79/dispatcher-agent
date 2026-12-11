@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 
-from dispatch.domain import Load, SourceRef
+from dispatch.domain import LaneHistory, Load, MarketView, Miles, PricingSettings, SourceRef
+from dispatch.domain.pricing import recommend
 from dispatch.extraction import run_template_parsers
 from dispatch.extraction.mapping import to_load
 from dispatch.flows.base import ApprovalRequest
-from dispatch.notify import approval_card, load_card
+from dispatch.notify import approval_card, deadline_card, load_card
 from tests.conftest import fixture_text
 
 
@@ -76,3 +78,49 @@ def test_the_load_card_says_dry_van_once() -> None:
     assert "Dry van · $1,000.00" in text and "DRY" not in text
     reefer = tender().model_copy(update={"commodity": "Frozen beer"})
     assert "Dry van · Frozen beer · $1,000.00" in load_card(reefer, "load_tender")
+
+
+def priced(load: Load) -> Load:
+    price = recommend(
+        sell_rate=Decimal(1000),
+        market=MarketView(provider="mock", low=Decimal(659), avg=Decimal(732), high=Decimal(820)),
+        miles=Miles(miles=305, source="osrm"),
+        history=LaneHistory(days=90),
+        settings=PricingSettings(),
+    )
+    return load.model_copy(update={"pricing": price})
+
+
+def test_the_tender_card_shows_the_price_check() -> None:
+    load = priced(tender(EMAIL))
+    text = card("accept_tender", load, load_id=load.id)
+    assert "Tender pays $1,000.00 · 305 mi · $3.28/mi" in text
+    assert "Carrier ≈ $732.00 (market $659.00–$820.00) · margin ≈ $268.00 (26.8%)" in text
+    assert "Target buy $732.00 · max buy $805.00" in text
+    assert "💡 Price check: accept: margin 26.8% at the expected carrier cost $732" in text
+    assert "Price check: accept" in card("decline_tender", load, reason="no trucks")
+
+
+def test_posting_above_the_max_buy_is_flagged() -> None:
+    load = priced(tender())
+    text = card("post_load", load, rate=900)
+    assert "Price check: target $732.00 · max buy $805.00" in text
+    assert "⚠️ The offer is above the max buy." in text
+    assert "above the max buy" not in card("post_load", load, rate=780)
+
+
+def test_deadline_cards_say_what_to_do() -> None:
+    load = priced(tender())
+    due = load.response_required_by
+    assert due is not None
+    soon = deadline_card(load, due - timedelta(minutes=95), overdue=False, run="again")
+    lines = soon.splitlines()
+    assert lines[0].startswith("⏰ <b>Tender 30100001: respond by ") and "(in 1 h 35 min)" in soon
+    assert "💡 Price check: accept" in lines[2]
+    assert (
+        lines[-1]
+        == "Nobody has decided it: “Decide again” has the desk look at it with a fresh price."
+    )
+    late = deadline_card(load, due + timedelta(minutes=1), overdue=True, run="stopped")
+    assert late.splitlines()[0] == "⌛ <b>Tender 30100001: the response deadline passed</b>"
+    assert late.splitlines()[-1] == "Its run stopped on an error: it needs a person."

@@ -10,6 +10,11 @@ pass; after `max_attempts` the email is set aside and people are told. A button 
 decides an approval once, resumes the run, and the next approval, if any, arrives as
 a new card.
 
+Tender deadlines: once a minute the worker looks at undecided brokered tenders. One
+reminder goes to the load's dispatcher `deadlines.remind_before_minutes` before the
+response is due (with a "Decide again" button when nobody decided it), and one notice
+when it is past due. Nothing is declined by itself.
+
 A load's run that waits for something (an offer, a "decide again") gets it from the
 `events` queue: the events loop hands each event over when the run waits for its
 kind, and keeps it until then. External actions cut off in the middle ("in doubt",
@@ -38,7 +43,7 @@ from typing import Any, Literal
 
 from dispatch.adapters.messaging.telegram import TelegramBot, escape
 from dispatch.config import InboxSettings, TenantConfig
-from dispatch.domain import Load
+from dispatch.domain import Direction, Load, LoadStatus
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices, mail_thread_id
 from dispatch.flows.lifecycle_graph import load_thread_id
@@ -46,9 +51,18 @@ from dispatch.flows.tender_graph import TenderFlow, open_flow
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.system_db import InboundRecord, LoadEvent, MessageStatus, SystemDB
 from dispatch.intake import MailCategory
-from dispatch.notify import DECIDED, Notifier, RecordingNotifier, TelegramNotifier, decided_card
+from dispatch.notify import (
+    DECIDED,
+    Notifier,
+    RecordingNotifier,
+    RunState,
+    TelegramNotifier,
+    deadline_card,
+    decided_card,
+)
 from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
 from dispatch.ports.mail import MailMessage, MailProvider
+from dispatch.ports.storage import LoadQuery
 from dispatch.registry import build_providers
 from dispatch.settings import Settings
 
@@ -56,6 +70,9 @@ log = logging.getLogger(__name__)
 
 OFFSET_COUNTER = "telegram_update_offset"
 START_COUNTER = "mail_start_epoch"  # when the worker first read mail (scan: new)
+UNDECIDED = [LoadStatus.PARSED, LoadStatus.PRICED]  # a brokered tender nobody answered yet
+OVERDUE_NOTICE_WINDOW = timedelta(days=1)  # no notice for deadlines long gone (old loads)
+DEADLINE_LOOKBACK = timedelta(days=30)  # tenders older than this are not deadline matters
 
 
 async def mail_since(
@@ -114,6 +131,7 @@ class Worker:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._mail_loop())
             tasks.create_task(self._events_loop())
+            tasks.create_task(self._deadline_loop())
             if self.bot is not None:
                 tasks.create_task(self._telegram_loop())
 
@@ -160,6 +178,14 @@ class Worker:
             except Exception:
                 log.exception("events pass failed; retrying in %s s", self.event_seconds)
             await asyncio.sleep(self.event_seconds)
+
+    async def _deadline_loop(self) -> None:
+        while True:
+            try:
+                await self.deadline_pass()
+            except Exception:
+                log.exception("deadline check failed")
+            await asyncio.sleep(self.config.deadlines.check_seconds)
 
     async def _telegram_loop(self) -> None:
         while True:
@@ -356,6 +382,52 @@ class Worker:
         except NotFoundError:
             return None
 
+    # --- tender deadlines -------------------------------------------------------------
+
+    async def deadline_pass(self, now: datetime | None = None) -> int:
+        """Remind about undecided tenders before they are due and tell when one is past
+        due; returns how many were sent. Each goes once per load and deadline, so a revised
+        tender with a new deadline is reminded of anew. A reminder lost to a crash right
+        after it was sent may come twice; one is never skipped."""
+        now = now or datetime.now(UTC)
+        lead = timedelta(minutes=self.config.deadlines.remind_before_minutes)
+        storage = self.flow.providers.storage
+        sent = 0
+        recent = LoadQuery(statuses=UNDECIDED, created_after=now - DEADLINE_LOOKBACK, limit=500)
+        for load in await storage.find(recent):
+            due = load.response_required_by
+            if load.direction is not Direction.BROKERED or due is None or now < due - lead:
+                continue
+            overdue = now >= due
+            if overdue and now - due > OVERDUE_NOTICE_WINDOW:
+                continue
+            if not overdue and load.created_at > due - lead:
+                continue  # it came in with less time than that: its new-load card says when
+            counter = f"tender_{'overdue' if overdue else 'reminder'}:{load.id}"
+            stamp = int(due.timestamp() // 60)  # minutes: fits the counter column
+            if await asyncio.to_thread(self.db.get_counter, self.tenant, counter) == stamp:
+                continue
+            run = await self._run_state(load.id)
+            try:
+                text = deadline_card(load, now, overdue=overdue, run=run)
+                await self.notifier.deadline(load, text, decide_again=run == "again")
+            except Exception:
+                log.exception("deadline notice for load %s failed", load.id)
+                continue
+            await asyncio.to_thread(self.db.set_counter, self.tenant, counter, stamp)
+            sent += 1
+        return sent
+
+    async def _run_state(self, load_id: str) -> RunState:
+        outcome = await self.flow.status(load_thread_id(self.tenant, load_id))
+        if outcome is None:
+            return "none"
+        if outcome.status == "paused":
+            return "card"
+        if outcome.status == "waiting" and "decide_again" in outcome.waiting_for:
+            return "again"
+        return "stopped" if outcome.status == "failed" else "none"
+
     # --- Telegram --------------------------------------------------------------------
 
     async def poll_telegram_once(self) -> int:
@@ -395,6 +467,9 @@ class Worker:
         assert self.bot is not None
         answer = self.bot.answer_callback
         kind, _, rest = (callback.get("data") or "").partition(":")
+        if kind == "again":
+            await self.handle_decide_again(callback, rest)
+            return
         token, _, pressed = rest.partition(":")
         if kind != "ap" or pressed not in ("approve", "reject"):
             await answer(callback["id"], "Unknown button")
@@ -437,6 +512,38 @@ class Worker:
             )  # fmt: skip
         await answer(callback["id"], DECIDED[decision])
         await self.after_run(outcome, resumed=True)
+
+    async def handle_decide_again(self, callback: dict[str, Any], load_id: str) -> None:
+        """“Decide again” under a deadline reminder: queue the event; the events loop
+        hands it to the load's run, and the shipper desk prices and decides afresh."""
+        assert self.bot is not None
+        answer = self.bot.answer_callback
+        person = self.config.dispatcher_by_telegram(callback["from"]["id"])
+        if person is None:
+            await answer(callback["id"], "You are not on the dispatcher list")
+            return
+        if await self._load(load_id) is None:
+            await answer(callback["id"], "Unknown load")
+            return
+        message = callback.get("message") or {}
+        pressed_on = message.get("message_id") or callback["id"]
+        queued = await asyncio.to_thread(
+            self.db.add_event,
+            self.tenant,
+            load_id,
+            "decide_again",
+            {"by": person.name},
+            dedupe_key=f"decide_again:{load_id}:{pressed_on}",
+        )
+        if not queued:
+            await answer(callback["id"], "Already asked")
+            return
+        if message:
+            shown = escape(message.get("text") or "")
+            await self.bot.edit_text(message["chat"]["id"], message["message_id"],
+                                     f"{shown}\n\n🔁 Asked to decide again by "
+                                     f"{escape(person.name)}")  # fmt: skip
+        await answer(callback["id"], "🔁 The desk looks at it again")
 
 
 def summary(load: Load, values: dict[str, Any]) -> str:
