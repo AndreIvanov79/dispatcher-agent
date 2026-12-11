@@ -15,6 +15,7 @@ class RouteEstimate(BaseModel):
     destination: str
     miles: int
     drive_hours: float
+    estimated: bool = False  # straight line × circuity: the routing service was unreachable
 
 
 class MileageProvider(Provider, Protocol):
