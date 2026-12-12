@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from anthropic import AsyncAnthropic
 from langchain_core.language_models import BaseChatModel
@@ -44,11 +44,26 @@ def merge_runs(old: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[s
     return {} if new is None else {**(old or {}), **new}
 
 
+class ToolCall(NamedTuple):
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    text: str  # the agent's last words
+    calls: tuple[ToolCall, ...] = ()  # what it asked for, in order: run, rejected or blocked
+
+    @property
+    def called(self) -> tuple[str, ...]:
+        return tuple(call.name for call in self.calls)
+
+
 @dataclass(frozen=True)
 class AgentStep:
     spec: tender.AgentSpec
     task: Callable[[str], str]  # load id → the agent's task
-    finish: Callable[[Any, str], Awaitable[Any]]  # (state, final text) → state update
+    finish: Callable[[Any, AgentResult], Awaitable[Any]]  # → state update
 
 
 def final_text(result: dict[str, Any]) -> str:
@@ -56,6 +71,28 @@ def final_text(result: dict[str, Any]) -> str:
         if isinstance(message, AIMessage) and message.text:
             return message.text
     return ""
+
+
+def langchain_result(result: dict[str, Any]) -> AgentResult:
+    messages = result.get("messages", [])
+    calls = [
+        ToolCall(c["name"], dict(c["args"]))
+        for m in messages
+        if isinstance(m, AIMessage)
+        for c in m.tool_calls
+    ]
+    return AgentResult(final_text(result), tuple(calls))
+
+
+def claude_result(run: AgentRun) -> AgentResult:
+    calls = [
+        ToolCall(block["name"], dict(block.get("input") or {}))
+        for message in run.messages
+        if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    ]
+    return AgentResult(run.final_text, tuple(calls))
 
 
 @dataclass
@@ -95,7 +132,7 @@ class AgentSteps:
             async def lc_node(state: State) -> State:
                 task = step.task(state["load_id"] or "")
                 result = await lc_agent.ainvoke({"messages": [HumanMessage(task)]})
-                update: State = await step.finish(state, final_text(result))
+                update: State = await step.finish(state, langchain_result(result))
                 return update
 
             graph.add_node(name, lc_node)
@@ -134,7 +171,7 @@ class AgentSteps:
                 "claude_decisions": {name: {}},
             }
             if result.status == "done":
-                update.update(await step.finish(state, result.final_text))
+                update.update(await step.finish(state, claude_result(result)))
             return update
 
         async def ask(state: State) -> State:

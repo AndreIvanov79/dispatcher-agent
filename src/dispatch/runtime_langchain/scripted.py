@@ -125,6 +125,12 @@ def scripted_model(script: Script) -> ScriptedChatModel:
     return ScriptedChatModel(script=script)
 
 
+def rules_model() -> BaseChatModel:
+    """The negotiation step without a model (`negotiation.mode: rules`): it does what
+    `list_offers` gives as the next step, through the same policies and approvals."""
+    return scripted_model(scenario_script(SCENARIOS["negotiation"]))
+
+
 def offline_model_factory(agent: str) -> BaseChatModel:
     if agent == "extraction":
         return scripted_model(extraction_script())

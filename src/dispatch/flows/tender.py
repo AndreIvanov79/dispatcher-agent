@@ -56,9 +56,7 @@ LOADBOARD = AgentSpec(
     "loadboard", "loadboard", ("get_load", "get_price", "post_load", "update_posting")
 )
 NEGOTIATION = AgentSpec(
-    "negotiation",
-    "negotiation",
-    ("get_load", "get_price", "list_offers", "counter_offer", "book_carrier"),
+    "negotiation", "negotiation", ("list_offers", "counter_offer", "book_carrier")
 )
 EXTRACTION_MAX_MODEL_CALLS = 3
 
@@ -183,8 +181,7 @@ def post_task(load_id: str) -> str:
 
 
 def negotiation_task(load_id: str) -> str:
-    return (f"A carrier's offer came in on load {load_id}. Book a carrier, counter an offer, "
-            "or wait for more offers.")  # fmt: skip
+    return f"Offers on load {load_id} changed. Call list_offers and carry out its next_step."
 
 
 async def mark_dispatched(ctx: TenderContext, load_id: str) -> bool:

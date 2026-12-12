@@ -15,6 +15,7 @@ asked to approve a wait. Approvals inside agent steps pause the run as before.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -24,7 +25,8 @@ from langgraph.types import interrupt
 from dispatch.domain import LoadStatus
 from dispatch.domain.status import ON_THE_BOARDS
 from dispatch.flows import tender
-from dispatch.flows.agent_steps import AgentStep, AgentSteps, merge_runs
+from dispatch.flows.agent_steps import AgentResult, AgentStep, AgentSteps, merge_runs
+from dispatch.negotiation import judge, next_step
 from dispatch.vetting import vet_offers
 
 LOAD_VALUES = (
@@ -44,6 +46,7 @@ class LoadState(TypedDict, total=False):
     desk_summary: str | None
     posting_summary: str | None
     negotiation_summary: str | None
+    expected_step: dict[str, Any] | None  # the rules' next step, taken before the agent ran
     last_event: dict[str, Any] | None  # the event that ended the latest wait
     # anthropic runtime: agent name → AgentRun (JSON), and decisions waiting for it
     claude_runs: Annotated[dict[str, Any], merge_runs]
@@ -77,8 +80,19 @@ def wait_for(*kinds: str, again: str | None = None) -> Any:
     return wait
 
 
+# (load id, a key it is said once under, text): a notice to the load's dispatcher
+Alert = Callable[[str, str, str], Awaitable[None]]
+
+
+async def _no_alert(load_id: str, key: str, text: str) -> None:
+    return None
+
+
 def build_lifecycle(
-    ctx: tender.TenderContext, steps: AgentSteps, checkpointer: BaseCheckpointSaver | None
+    ctx: tender.TenderContext,
+    steps: AgentSteps,
+    checkpointer: BaseCheckpointSaver | None,
+    alert: Alert = _no_alert,
 ) -> Any:
     storage = ctx.providers.storage
 
@@ -86,19 +100,45 @@ def build_lifecycle(
         await tender.price(ctx, state["load_id"])
         return {}
 
-    async def finish_desk(state: LoadState, text: str) -> LoadState:
+    async def finish_desk(state: LoadState, result: AgentResult) -> LoadState:
         decision = await tender.tender_decision(ctx, state["load_id"])
-        return {"tender_decision": decision, "desk_summary": text}
+        return {"tender_decision": decision, "desk_summary": result.text}
 
-    async def finish_post(state: LoadState, text: str) -> LoadState:
-        return {"posting_summary": text}
+    async def finish_post(state: LoadState, result: AgentResult) -> LoadState:
+        return {"posting_summary": result.text}
 
-    async def finish_negotiation(state: LoadState, text: str) -> LoadState:
-        return {"negotiation_summary": text}
+    async def finish_negotiation(state: LoadState, result: AgentResult) -> LoadState:
+        """In agent mode the agent's move is judged by the rules: written to the audit,
+        and told to the dispatcher when it is not what the rules chose. (In rules mode
+        the move is the rules'.)"""
+        update: LoadState = {"negotiation_summary": result.text}
+        if ctx.config.negotiation.mode != "agent":
+            return update
+        load = await storage.get(state["load_id"])
+        expected = state.get("expected_step") or next_step(load).as_dict(load.id)
+        verdict = judge(expected, result.calls)
+        said = result.text.strip()
+        steps.audit.record("negotiation.judged", load_id=load.id, verdict=verdict.verdict,
+                           expected=verdict.expected, got=verdict.got, said=said[:500])  # fmt: skip
+        if verdict.right:
+            return update
+        name = load.refs.shipment_id or load.id
+        quoted = f" It said: “{said[:300]}”" if said else ""
+        if verdict.verdict == "missed":
+            what = "did not do it"
+        else:
+            what = f"asked for {verdict.got} instead"
+        text = (
+            f"⚠️ Load {name}: the rules say {verdict.expected} ({expected.get('why')}); the "
+            f"negotiation agent {what}.{quoted} The offers are looked at again with the next "
+            f"offer, or now with /negotiate {name}."
+        )
+        await alert(load.id, f"judged:{verdict.verdict}:{verdict.expected}:{verdict.got}", text)
+        return update
 
     async def vet(state: LoadState) -> LoadState:
-        await vet_offers(ctx.providers, state["load_id"])
-        return {}
+        load = await vet_offers(ctx.providers, state["load_id"])
+        return {"expected_step": next_step(load).as_dict(load.id)}
 
     async def after_negotiation(state: LoadState) -> str:
         load = await storage.get(state["load_id"])

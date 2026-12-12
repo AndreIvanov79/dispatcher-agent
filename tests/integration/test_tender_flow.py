@@ -238,7 +238,9 @@ async def test_survives_restart_with_postgres_state(runtime: AgentRuntime, tmp_p
 async def test_runtimes_can_be_mixed_per_agent() -> None:
     """E.g. a local model reads the email, Claude makes the decisions."""
     config = make_config(
-        agent_runtime="anthropic", agent_runtime_overrides={"extraction": "langchain"}
+        agent_runtime="anthropic",
+        agent_runtime_overrides={"extraction": "langchain"},
+        negotiation={"mode": "agent"},  # rules (the default) take no model at all
     )
     api = FakeAnthropicAPI()
     async with open_flow(
@@ -379,3 +381,10 @@ async def test_policies_see_the_price_check(runtime: AgentRuntime) -> None:
     load = await flow.providers.storage.get(final.values["load_id"])
     assert load.status is LoadStatus.TENDER_ACCEPTED and load.postings == []
     assert "blocked by company policy" in final.values["posting_summary"]
+
+
+async def test_negotiation_by_rules_takes_no_model() -> None:
+    async with open_flow(make_config(), state_url="memory", runtime="anthropic",
+                         offline=True) as flow:  # fmt: skip
+        assert "negotiation" not in flow.runtimes
+        assert set(flow.runtimes.values()) == {"anthropic"}

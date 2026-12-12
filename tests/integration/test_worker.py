@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
 
 from dispatch.adapters.messaging.telegram import TelegramBot, keyboard, who_wrote
 from dispatch.adapters.mock.mail import MockMailbox
@@ -24,6 +29,7 @@ from dispatch.notify import TelegramNotifier
 from dispatch.ports.base import AuthenticationError, Capability, Port, PortError
 from dispatch.ports.mail import Attachment, MailMessage, OutgoingMail
 from dispatch.ports.storage import LoadQuery
+from dispatch.runtime_langchain.scripted import offline_model_factory, scripted_model
 from dispatch.worker import OFFSET_COUNTER, START_COUNTER, Worker
 from tests.conftest import fixture_text, make_config, make_email
 from tests.telegram_fake import TOKEN, FakeTelegram
@@ -39,18 +45,20 @@ class World:
     db: SystemDB
 
 
-@pytest.fixture
-async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[World]:
+@asynccontextmanager
+async def make_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, flow: dict[str, Any] | None = None,
+    **config: Any,
+) -> AsyncIterator[World]:  # fmt: skip
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
     monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", "-100")
-    config = make_config(
-        dispatchers=[{"name": "Anna", "telegram_id": ANNA}, {"name": "Boris", "telegram_id": BORIS}]
-    )
+    people = [{"name": "Anna", "telegram_id": ANNA}, {"name": "Boris", "telegram_id": BORIS}]
+    settings = make_config(dispatchers=people, **config)
     telegram = FakeTelegram()
     bot = TelegramBot(tenant_id="test", transport=telegram.transport(), retry_delays=(0,))
     db = SystemDB(str(tmp_path / "system.sqlite"))
     db.set_counter("test", START_COUNTER, 1_700_000_000)  # first started in 2023
-    notifier = TelegramNotifier(bot, config, db)
+    notifier = TelegramNotifier(bot, settings, db)
     services = InboundServices(
         notifier=notifier,
         document_store=LocalDocumentStore(tmp_path / "docs"),
@@ -60,12 +68,18 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     )
     mailbox = MockMailbox(messages=[make_email(fixture_text("tender_starred_anon.txt"))])
     async with open_flow(
-        config, state_url="memory", offline=True, audit=db.audit_log("test"),
-        idempotency=db.idempotency_store("test"), services=services,
-    ) as flow:  # fmt: skip
-        worker = Worker(config=config, flow=flow, mailbox=mailbox, db=db, notifier=notifier,
-                        bot=bot, long_poll=0)  # fmt: skip
+        settings, state_url="memory", offline=True, audit=db.audit_log("test"),
+        idempotency=db.idempotency_store("test"), services=services, **(flow or {}),
+    ) as tender_flow:  # fmt: skip
+        worker = Worker(config=settings, flow=tender_flow, mailbox=mailbox, db=db,
+                        notifier=notifier, bot=bot, long_poll=0)  # fmt: skip
         yield World(worker, telegram, mailbox, db)
+
+
+@pytest.fixture
+async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[World]:
+    async with make_world(tmp_path, monkeypatch) as made:
+        yield made
 
 
 def cards_sent(telegram: FakeTelegram) -> list[dict[str, object]]:
@@ -837,3 +851,127 @@ async def test_dispatchers_mark_booked_loads_dispatched(world: World) -> None:
     assert await world.worker.events_pass() == 1
     stored = await world.worker.flow.providers.storage.get(load.id)
     assert stored.status is LoadStatus.DISPATCHED
+
+
+# --- negotiation: rules by default, an agent on request ---------------------------------
+
+
+async def test_a_declined_counter_is_offered_again_with_negotiate(world: World) -> None:
+    await open_for_offers(world)
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+    await world.worker.poll_mail_once()
+    await world.worker.events_pass()
+    card = cards_sent(world.telegram)[-1]
+    world.telegram.press(ANNA, dict(world.telegram.buttons(card))["❌ Reject"], card)
+    await world.worker.poll_telegram_once()
+    assert sent_mail(world) == [] and not any(
+        t.startswith("⚠️ Load") for t in texts_to(world, "1001")
+    )
+
+    world.telegram.say(BORIS, "/negotiate 30100001")
+    await world.worker.poll_telegram_once()
+    assert texts_to(world, "1002")[-1] == "🔁 Load 30100001: the offers are looked at again."
+    assert await world.worker.events_pass() == 1
+    again = cards_sent(world.telegram)[-1]
+    assert again is not card and "Counter Joe Carrier (MC 123456)" in str(again["text"])
+
+
+async def test_negotiate_is_for_dispatchers_and_open_loads(world: World) -> None:
+    await open_for_offers(world)
+    for who, text in ((STRANGER, "/negotiate 30100001"), (BORIS, "/negotiate"),
+                      (BORIS, "/negotiate 99999999")):  # fmt: skip
+        world.telegram.say(who, text)
+    await world.worker.poll_telegram_once()
+    assert texts_to(world, str(STRANGER))[-1] == "Only dispatchers can do that."
+    assert texts_to(world, "1002")[-2:] == [
+        "Usage: /negotiate &lt;load ref&gt;",
+        "No load open for offers matches 99999999.",
+    ]
+    assert world.db.pending_events("test") == []
+
+
+def says_it_countered(agent: str) -> BaseChatModel:
+    """A negotiation model that claims the counter and calls nothing."""
+    if agent == "negotiation":
+        return scripted_model(lambda messages: AIMessage(content="I countered with $732."))
+    return offline_model_factory(agent)
+
+
+async def test_a_step_the_agent_leaves_undone_is_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with make_world(tmp_path, monkeypatch, negotiation={"mode": "agent"},
+                          flow={"model_factory": says_it_countered}) as world:  # fmt: skip
+        assert world.worker.flow.runtimes["negotiation"] == "langchain"
+        await open_for_offers(world)
+        before = len(cards_sent(world.telegram))
+        carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+        await world.worker.poll_mail_once()
+        await world.worker.events_pass()
+        assert len(cards_sent(world.telegram)) == before and sent_mail(world) == []
+        alert = texts_to(world, "1001")[-1]
+        assert alert.startswith(
+            "⚠️ Load 30100001: the rules say counter Joe Carrier (MC 123456) at $805.00 ("
+        ), alert
+        assert "the negotiation agent did not do it. It said: “I countered with $732.”" in alert
+        assert alert.endswith("or now with /negotiate 30100001.")
+        (judged,) = world.db.audit_log("test").events("negotiation.judged")
+        assert judged.data["verdict"] == "missed" and judged.data["got"] == "nothing"
+
+        world.telegram.say(ANNA, "/negotiate 30100001")  # the agent fails the same way
+        await world.worker.poll_telegram_once()
+        await world.worker.events_pass()
+        alerts = [t for t in texts_to(world, "1001") if t.startswith("⚠️ Load 30100001")]
+        assert len(alerts) == 1  # told once
+
+
+def counters_too_low(agent: str) -> BaseChatModel:
+    """A negotiation model that counters every offer at $700."""
+    if agent != "negotiation":
+        return offline_model_factory(agent)
+
+    def script(messages: list[Any]) -> AIMessage:
+        listed = next((m for m in messages if getattr(m, "name", None) == "list_offers"), None)
+        if listed is None:
+            task = next(m for m in messages if isinstance(m, HumanMessage)).text
+            load_id = task.split("load ")[1].split(" ")[0]
+            call = {"name": "list_offers", "args": {"load_id": load_id}, "id": "c1"}
+            return AIMessage(content="", tool_calls=[call])
+        if any(getattr(m, "name", None) == "counter_offer" for m in messages):
+            return AIMessage(content="Countered at $700.")
+        data = json.loads(str(listed.content))
+        offer_id = data["offers"][0]["offer_id"]
+        args = {"load_id": data["load_id"], "offer_id": offer_id, "amount": 700}
+        call = {"name": "counter_offer", "args": args, "id": "c2"}
+        return AIMessage(content="", tool_calls=[call])
+
+    return scripted_model(script)
+
+
+@pytest.mark.parametrize("model", ["rules-following", "too-low"])
+async def test_agent_moves_are_judged_by_the_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    flow = {"model_factory": counters_too_low} if model == "too-low" else {}
+    async with make_world(tmp_path, monkeypatch, negotiation={"mode": "agent"},
+                          flow=flow) as world:  # fmt: skip
+        await open_for_offers(world)
+        carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+        await world.worker.poll_mail_once()
+        await world.worker.events_pass()
+        card = approve_last_card(world)  # the card shows the amount: a dispatcher may say no
+        await world.worker.poll_telegram_once()
+        (judged,) = world.db.audit_log("test").events("negotiation.judged")
+        alerts = [t for t in texts_to(world, "1001") if t.startswith("⚠️ Load")]
+        if model == "rules-following":
+            assert "with $805.00?" in str(card["text"])
+            assert judged.data["verdict"] == "right" and alerts == []
+            return
+        assert "with $700.00?" in str(card["text"])
+        assert judged.data["verdict"] == "wrong_args"
+        assert (
+            judged.data["got"].startswith("counter_offer offer of_")
+            and "$700.00" in judged.data["got"]
+        )
+        (alert,) = alerts
+        assert "the negotiation agent asked for counter_offer offer of_" in alert

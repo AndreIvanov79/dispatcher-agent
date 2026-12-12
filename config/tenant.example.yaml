@@ -39,7 +39,15 @@ providers:
   loadboard: [{provider: mock, options: {board_name: mockboard}}]
   rates: [{provider: mock}]
   mileage: [{provider: mock}]
+  # Road miles from OSRM. The default server is the public FOSSGIS one: free, best effort,
+  # not for production load; set base_url to your own. Down: straight line × 1.18, marked.
+  # mileage: [{provider: osrm}]
   vetting: [{provider: mock}]
+  # FMCSA QCMobile (.env: FMCSA_WEBKEY). Fails a carrier not allowed to operate, with
+  # inactive authority, out of service, rated unsatisfactory or without insurance on file;
+  # warns on a conditional rating, authority younger than min_authority_days, or an email
+  # unlike FMCSA's. More than one provider: every one is asked, the worst verdict counts.
+  # vetting: [{provider: fmcsa, options: {min_authority_days: 90}}]
   tracking: [{provider: mock}]
   eld: [{provider: mock}]
   accounting: [{provider: mock}]
@@ -106,6 +114,18 @@ pricing:
   max_over_target_pct: 10   # max buy = target buy + 10%, never past the minimum margin
   history_days: 90
   min_history: 3
+
+# Carriers' offers. Code picks the next step (src/dispatch/negotiation.py): book at or
+# below the target buy; above it, counter once by email (at the target, or at the max
+# buy when the offer is above that); book the answer within the max buy, else wait.
+# Only carriers that passed vetting. Counters and bookings follow the policies above.
+#   rules: carried out without a model (no cost, always the rules)
+#   agent: the negotiation agent carries it out on its model; every move is judged by
+#          the rules (audit; a notice to the dispatcher when it differs, /negotiate
+#          tries again). Before switching, measure the model on fixed cases:
+#          `dispatch-spike eval negotiation` (paid runs; --recorded: live verdicts)
+negotiation:
+  mode: rules
 
 # Tender response deadlines: one reminder this long before an undecided tender is due
 # (with a "Decide again" button when nobody decided it) and one notice when it is past
@@ -210,5 +230,5 @@ anthropic:
     extraction: {effort: medium}
     offer_intake: {effort: low}   # a carrier's price, when the template cannot read it
     shipper_desk: {effort: high}
-    negotiation: {effort: high}   # counters and bookings
+    negotiation: {effort: high}   # counters and bookings (negotiation.mode: agent)
     loadboard: {effort: medium}

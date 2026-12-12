@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from dispatch.domain import Load, Offer, PriceRecommendation, Stop
+from dispatch.negotiation import countered, next_step
 
 
 def to_json(data: Any) -> str:
@@ -87,17 +88,9 @@ def price_summary(load: Load, price: PriceRecommendation) -> dict[str, Any]:
     }
 
 
-def _same_carrier(a: Offer, b: Offer) -> bool:
-    keys = (("mc_number", a.mc_number), ("dot_number", a.dot_number),
-            ("contact_email", a.contact_email))  # fmt: skip
-    return any(value and getattr(b, field) == value for field, value in keys)
-
-
 def offer_summary(load: Load, offer: Offer) -> dict[str, Any]:
     """An offer as the negotiation agent reads it. `we_countered`: our latest counter
     to this carrier on this load, on any of its offers (a carrier is countered once)."""
-    counters = [o for o in load.offers if o.countered is not None and _same_carrier(offer, o)]
-    latest = max(counters, key=lambda o: o.countered_at or o.received_at, default=None)
     vetting = offer.vetting
     return {
         "offer_id": offer.id,
@@ -118,15 +111,20 @@ def offer_summary(load: Load, offer: Offer) -> dict[str, Any]:
             if vetting
             else None
         ),
-        "we_countered": latest.countered if latest else None,
+        "we_countered": countered(load, offer),
     }
 
 
 def offers_summary(load: Load) -> dict[str, Any]:
+    """The offers, cheapest first, and `next_step`: what the rules say to do now."""
     offers = sorted(load.offers, key=lambda o: (o.amount, o.received_at))
+    price = load.pricing
     return {
         "load_id": load.id,
         "status": load.status.value,
         "booked": load.carrier.model_dump(mode="json") if load.carrier else None,
+        "target_buy": price.target_buy if price else None,
+        "max_buy": price.max_buy if price else None,
+        "next_step": next_step(load).as_dict(load.id),
         "offers": [offer_summary(load, o) for o in offers],
     }

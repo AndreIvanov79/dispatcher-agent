@@ -12,6 +12,8 @@
     dispatch-spike telegram me               # check the bot token
     dispatch-spike telegram ids              # who wrote to the bot: lines for .env
     dispatch-spike eval extraction|intake    # accuracy on the golden set (paid calls)
+    dispatch-spike eval negotiation          # the negotiation agent vs the rules (paid runs)
+    dispatch-spike eval negotiation --recorded   # how it did on live loads (no calls)
 
 `--runtime langchain|anthropic` overrides the tenant's agent runtime. `run` stops at the
 first approval; `resume` continues it, typically from another process, which shows
@@ -288,10 +290,27 @@ async def _telegram_ids(args: argparse.Namespace, settings: Settings, config: Te
 
 
 async def _eval(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
-    from dispatch.evals import eval_extraction, eval_intake, print_report
+    from dispatch.evals import (
+        eval_extraction,
+        eval_intake,
+        eval_negotiation,
+        print_recorded,
+        print_report,
+    )
 
-    run = eval_extraction if args.what == "extraction" else eval_intake
-    report = await run(config, runtime=args.runtime, offline=args.offline)
+    if args.recorded:
+        from dispatch.infra.system_db import SystemDB
+
+        if args.what != "negotiation":
+            sys.exit("--recorded is for `eval negotiation`")
+        entries = SystemDB(settings.system_db_url).audit_log(config.tenant_id)
+        print_recorded(entries.events("negotiation.judged"), days=args.days)
+        return
+    if args.what == "negotiation":
+        report = await eval_negotiation(config, runtime=args.runtime, offline=args.offline)
+    else:
+        run = eval_extraction if args.what == "extraction" else eval_intake
+        report = await run(config, runtime=args.runtime, offline=args.offline)
     mode = "offline" if args.offline else (args.runtime or config.runtime_for(args.what))
     if not print_report(f"{args.what} eval ({mode})", report):
         sys.exit(1)
@@ -357,9 +376,15 @@ def main(argv: list[str] | None = None) -> None:
     telegram_sub.add_parser("me", help="check the bot token (getMe)")
     telegram_sub.add_parser("ids", help="who wrote to the bot: lines for .env")
 
-    evals = sub.add_parser("eval", help="accuracy on the golden set (one paid call per case)")
-    evals.add_argument("what", choices=["extraction", "intake"])
+    evals = sub.add_parser("eval", help="model accuracy: golden set, negotiation vs the rules")
+    evals.add_argument("what", choices=["extraction", "intake", "negotiation"])
     evals.add_argument("--offline", action="store_true", help="scripted models, no API calls")
+    evals.add_argument(
+        "--recorded",
+        action="store_true",
+        help="negotiation: verdicts from live runs in agent mode, no calls",
+    )
+    evals.add_argument("--days", type=int, default=30, help="with --recorded: how far back")
 
     args = parser.parse_args(argv)
     # Provider SDKs read API keys from the process environment, so .env is loaded into

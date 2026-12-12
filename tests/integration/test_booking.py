@@ -168,6 +168,8 @@ async def test_a_counter_goes_once_by_email_and_is_remembered(desk: Desk) -> Non
     assert stored.countered == Decimal("805.40") and stored.countered_at is not None
     listed = await desk.run("list_offers")
     assert listed["offers"][0]["we_countered"] == "805.40"  # type: ignore[index]
+    step = listed["next_step"]  # countered once, still above the max buy: wait
+    assert step["action"] == "wait" and step["tool_args"] is None  # type: ignore[index]
 
 
 @pytest.mark.parametrize(

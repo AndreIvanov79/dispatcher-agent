@@ -218,6 +218,20 @@ class DeadlineSettings(BaseModel):
     )
 
 
+class NegotiationSettings(BaseModel):
+    """Carriers' offers. Code decides the next step (dispatch/negotiation.py: book,
+    counter once, or wait); counters and bookings go through the policies and
+    approvals either way.
+
+    `rules`: the step is carried out without a model. `agent`: the negotiation agent
+    gets it on its model and runtime (room for reading carriers' conditions later); a
+    step it leaves undone is reported to the load's dispatcher."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["rules", "agent"] = "rules"
+
+
 DISPATCHERS_ENV = "DISPATCHERS"
 
 
@@ -252,6 +266,7 @@ class TenantConfig(BaseModel):
     inbox: InboxSettings = Field(default_factory=InboxSettings)
     pricing: PricingSettings = Field(default_factory=PricingSettings)
     deadlines: DeadlineSettings = Field(default_factory=DeadlineSettings)
+    negotiation: NegotiationSettings = Field(default_factory=NegotiationSettings)
     # New loads are assigned round-robin among the active dispatchers. Who they are
     # (names and Telegram ids) is the deployment's data: it comes from .env
     # (DISPATCHERS), never from the YAML; see from_yaml.

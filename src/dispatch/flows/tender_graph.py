@@ -28,6 +28,7 @@ from typing import Any, TypedDict
 
 from anthropic import AsyncAnthropic
 from langchain_core.exceptions import ModelRefusalError
+from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
@@ -161,8 +162,12 @@ class TenderFlow:
         self.config = config
         self.services = services or InboundServices()
         self.providers = providers
+        # agents on a model; `negotiation.mode: rules` runs that step without one
+        rules = config.negotiation.mode == "rules"
         self.runtimes: dict[str, AgentRuntime] = {
-            agent: runtime or config.runtime_for(agent) for agent in TENDER_AGENTS
+            agent: runtime or config.runtime_for(agent)
+            for agent in TENDER_AGENTS
+            if not (rules and agent == "negotiation")
         }
         self.audit = audit or MemoryAuditLog()
         self.idempotency = idempotency or MemoryIdempotencyStore()
@@ -184,17 +189,36 @@ class TenderFlow:
             lambda agent: build_chat_model(config.langchain.model_for(agent))
         )
         self._client = anthropic_client
+        models = self._model_factory
+
+        def step_models(agent: str) -> BaseChatModel:
+            if rules and agent == "negotiation":
+                from dispatch.runtime_langchain.scripted import rules_model
+
+                return rules_model()
+            return models(agent)
+
         self.steps = AgentSteps(
             config=config,
-            runtimes=self.runtimes,
+            runtimes={**self.runtimes, **({"negotiation": "langchain"} if rules else {})},
             tools=self.tools,
-            model_factory=self._model_factory,
+            model_factory=step_models,
             claude_client=self._claude_client,
             audit=self.audit,
             idempotency=self.idempotency,
         )
         self.graph = self._build_graph(checkpointer)
-        self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer)
+        self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer, self._alert)
+
+    async def _alert(self, load_id: str, key: str, text: str) -> None:
+        """A notice to the load's dispatcher, said once per key."""
+        load = await self.providers.storage.get(load_id)
+
+        async def send() -> str:
+            await self.services.notifier.notice(text, load)
+            return "sent"
+
+        await self.outbox.once(self.outbox.key(load_id, key), "alert", send, load_id=load_id)
 
     # --- runtime plumbing ----------------------------------------------------------
 
