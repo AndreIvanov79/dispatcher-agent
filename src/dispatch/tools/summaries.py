@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from dispatch.domain import Load, PriceRecommendation, Stop
+from dispatch.domain import Load, Offer, PriceRecommendation, Stop
 
 
 def to_json(data: Any) -> str:
@@ -47,6 +47,8 @@ def load_summary(load: Load) -> dict[str, Any]:
             load.response_required_by.isoformat() if load.response_required_by else None
         ),
         "postings": [p.model_dump(mode="json") for p in load.postings],
+        "offers": len(load.offers),
+        "booked_carrier": load.carrier.label() if load.carrier else None,
         "low_confidence_fields": load.low_confidence_fields,
     }
 
@@ -82,4 +84,49 @@ def price_summary(load: Load, price: PriceRecommendation) -> dict[str, Any]:
         "expected_margin": price.margin,
         "expected_margin_pct": price.margin_pct,
         "priced_at": price.priced_at.isoformat(),
+    }
+
+
+def _same_carrier(a: Offer, b: Offer) -> bool:
+    keys = (("mc_number", a.mc_number), ("dot_number", a.dot_number),
+            ("contact_email", a.contact_email))  # fmt: skip
+    return any(value and getattr(b, field) == value for field, value in keys)
+
+
+def offer_summary(load: Load, offer: Offer) -> dict[str, Any]:
+    """An offer as the negotiation agent reads it. `we_countered`: our latest counter
+    to this carrier on this load, on any of its offers (a carrier is countered once)."""
+    counters = [o for o in load.offers if o.countered is not None and _same_carrier(offer, o)]
+    latest = max(counters, key=lambda o: o.countered_at or o.received_at, default=None)
+    vetting = offer.vetting
+    return {
+        "offer_id": offer.id,
+        "carrier": offer.carrier(),
+        "mc_number": offer.mc_number,
+        "dot_number": offer.dot_number,
+        "amount": offer.amount,
+        "channel": offer.channel,
+        "can_email": offer.contact_email is not None,
+        "received_at": offer.received_at.isoformat(),
+        "notes": offer.notes,
+        "vetting": (
+            {
+                "verdict": vetting.verdict.value,
+                "reasons": vetting.reasons,
+                "legal_name": vetting.legal_name,
+            }
+            if vetting
+            else None
+        ),
+        "we_countered": latest.countered if latest else None,
+    }
+
+
+def offers_summary(load: Load) -> dict[str, Any]:
+    offers = sorted(load.offers, key=lambda o: (o.amount, o.received_at))
+    return {
+        "load_id": load.id,
+        "status": load.status.value,
+        "booked": load.carrier.model_dump(mode="json") if load.carrier else None,
+        "offers": [offer_summary(load, o) for o in offers],
     }

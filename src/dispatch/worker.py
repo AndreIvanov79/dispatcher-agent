@@ -505,6 +505,9 @@ class Worker:
         if command == "/offer":
             await self.handle_offer_command(message, text, update.get("update_id"))
             return
+        if command == "/dispatched":
+            await self.handle_dispatched_command(message, text)
+            return
         if command in ("/start", "/id"):
             user = message.get("from", {})
             known = self.config.dispatcher_by_telegram(user.get("id", 0))
@@ -559,6 +562,37 @@ class Worker:
         await inbound.offer_kept(flow.ctx, flow.services, flow.idempotency, load, offer,
                                  notify=load.assigned_dispatcher != person.name)  # fmt: skip
         await self.bot.send_message(chat, escape(f"✅ Kept.\n{offers.offer_notice(load, offer)}"))
+
+    async def handle_dispatched_command(self, message: dict[str, Any], text: str) -> None:
+        """`/dispatched <load ref>`: the carrier confirmed by phone or the signed rate
+        confirmation came another way; the booked load's run marks it dispatched."""
+        assert self.bot is not None
+        chat = message["chat"]["id"]
+        person = self.config.dispatcher_by_telegram(message.get("from", {}).get("id", 0))
+        if person is None:
+            await self.bot.send_message(chat, "Only dispatchers can mark loads dispatched.")
+            return
+        words = text.split()[1:]
+        if len(words) != 1:
+            await self.bot.send_message(chat, "Usage: /dispatched &lt;load ref&gt;")
+            return
+        storage = self.flow.providers.storage
+        found = await offers.load_by_ref(storage, words[0], [LoadStatus.BOOKED])
+        if len(found) != 1:
+            many = f"{len(found)} booked loads match" if found else "No booked load matches"
+            await self.bot.send_message(chat, escape(f"{many} {words[0]}."))
+            return
+        load = found[0]
+        await asyncio.to_thread(
+            self.db.add_event,
+            self.tenant,
+            load.id,
+            "dispatched",
+            {"by": person.name},
+            dedupe_key=f"dispatched:{load.id}",
+        )
+        name = load.refs.shipment_id or load.id
+        await self.bot.send_message(chat, escape(f"🚚 Load {name} goes to dispatched."))
 
     async def handle_button(self, callback: dict[str, Any]) -> None:
         assert self.bot is not None
@@ -660,6 +694,10 @@ def summary(load: Load, values: dict[str, Any]) -> str:
         parts.append(f"tender {decision}")
     if posting := values.get("posting_summary"):
         parts.append(str(posting))
+    if load.carrier is not None:
+        parts.append(f"carrier {load.carrier.label()} at ${load.carrier.rate:,.2f}")
+    if (negotiation := values.get("negotiation_summary")) and load.carrier is None:
+        parts.append(str(negotiation))
     return " · ".join(parts)
 
 

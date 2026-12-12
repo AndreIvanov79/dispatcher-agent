@@ -23,14 +23,21 @@ from typing import TYPE_CHECKING, Any, Protocol
 from dispatch import offers
 from dispatch.adapters.documents.pdf import PdfDocuments
 from dispatch.config import OcrSettings
-from dispatch.domain import Load, Offer
+from dispatch.domain import DocumentRef, Load, LoadStatus, Offer
 from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.flows.tender import TenderContext
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.idempotency import IdempotencyStore
+from dispatch.infra.mail_links import MailLink, MailLinks, MemoryMailLinks
 from dispatch.intake import LlmTriager, MailCategory, triage
 from dispatch.notify import Notifier, RecordingNotifier
-from dispatch.ports.base import Capability, CapabilityNotSupportedError, NotFoundError, Port
+from dispatch.ports.base import (
+    Capability,
+    CapabilityNotSupportedError,
+    ConflictError,
+    NotFoundError,
+    Port,
+)
 from dispatch.ports.documents import DocumentRenderer, RenderedDocument
 from dispatch.ports.mail import MailMessage
 
@@ -52,14 +59,6 @@ def _memory_rotation() -> Rotation:
     return lambda _tenant, size: next(counter) % size
 
 
-class MailLinks(Protocol):
-    """Mail we sent about loads (`SystemDB` keeps it; memory in tests)."""
-
-    def link_mail(self, tenant_id: str, message_id: str, load_id: str, purpose: str) -> None: ...
-
-    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None: ...
-
-
 class LoadEvents(Protocol):
     """The queue the worker drains into the loads' runs (`SystemDB`; memory in tests)."""
 
@@ -72,18 +71,6 @@ class LoadEvents(Protocol):
         *,
         dedupe_key: str | None = None,
     ) -> bool: ...
-
-
-@dataclass
-class MemoryMailLinks:
-    links: dict[tuple[str, str], str] = field(default_factory=dict)
-
-    def link_mail(self, tenant_id: str, message_id: str, load_id: str, purpose: str) -> None:
-        self.links.setdefault((tenant_id, message_id), load_id)
-
-    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None:
-        found = (self.links.get((tenant_id, m)) for m in reversed(message_ids))
-        return next((load_id for load_id in found if load_id), None)
 
 
 @dataclass
@@ -275,15 +262,13 @@ async def notice(
 # --- carriers' offers ------------------------------------------------------------------
 
 
-async def answered_load(
+async def mail_link(
     ctx: TenderContext, services: InboundServices, msg: MailMessage
-) -> str | None:
-    """The load whose mail this email answers (In-Reply-To, References), if any."""
-    thread = [*msg.references, *([msg.in_reply_to] if msg.in_reply_to else [])]
-    if not thread:
+) -> MailLink | None:
+    """The mail of ours this email answers (In-Reply-To, References), if any."""
+    if not (thread := offers.mail_thread(msg)):
         return None
-    links = services.mail_links
-    return await asyncio.to_thread(links.load_for_mail, ctx.config.tenant_id, thread)
+    return await asyncio.to_thread(services.mail_links.link_of, ctx.config.tenant_id, thread)
 
 
 async def take_offer(
@@ -292,31 +277,32 @@ async def take_offer(
     idempotency: IdempotencyStore,
     msg: MailMessage,
     reader: offers.OfferReader,
-    load_id: str | None = None,
+    answers: MailLink | None = None,
 ) -> dict[str, Any]:
     """A carrier's email: find the load, read the offer, keep it and wake the load's run.
-    Returns the state values; `offer_note` says why nothing was kept."""
+    On a booked load it is the rate confirmation coming back. Returns the state values;
+    `offer_note` says why nothing was kept."""
     storage = ctx.providers.storage
-    tenant = ctx.config.tenant_id
-    if load_id:
+    if answers is not None:
         try:
-            load, how = await storage.get(load_id), "an answer to our mail about it"
+            load, how = await storage.get(answers.load_id), "an answer to our mail about it"
         except NotFoundError:
-            return {"load_id": None, "offer_note": f"It answers our mail about load {load_id}, "
-                    "which is gone."}  # fmt: skip
+            return {"load_id": None, "offer_note": "It answers our mail about load "
+                    f"{answers.load_id}, which is gone."}  # fmt: skip
     else:
-
-        async def answers(thread: list[str]) -> str | None:
-            return await asyncio.to_thread(services.mail_links.load_for_mail, tenant, thread)
-
-        found, how = await offers.link(storage, msg, answers)
+        found, how = await offers.link(storage, msg)
         if found is None:
             return {"offer_note": f"Not linked to a load: {how}."}
         load = found
+    if load.carrier is not None:
+        return await rate_con_reply(ctx, services, idempotency, msg, load)
+    countered = None
+    if answers is not None and answers.kind == "counter_offer":
+        countered = next((o for o in load.offers if o.id == answers.offer_id), None)
     ours = [n for n in (ctx.config.company.mc_number,) if n]
     reading, source = await offers.read_offer(msg, reader, ours=ours)
     values: dict[str, Any] = {"load_id": load.id, "offer_source": source}
-    offer = offers.offer_from_email(load, msg, reading)
+    offer = offers.offer_from_email(load, msg, reading, countered)
     if offer is None:
         return {**values, "offer_note": f"Linked to the load by {how}; no price in it."}
     try:
@@ -325,6 +311,62 @@ async def take_offer(
         return {**values, "offer_note": f"An offer of ${offer.amount:,.2f}, not kept: {exc}."}
     await offer_kept(ctx, services, idempotency, load, offer)
     return {**values, "offer_id": offer.id}
+
+
+async def rate_con_reply(
+    ctx: TenderContext,
+    services: InboundServices,
+    idempotency: IdempotencyStore,
+    msg: MailMessage,
+    load: Load,
+) -> dict[str, Any]:
+    """The booked carrier writes back: with a file attached, it is the signed rate
+    confirmation; it is kept with the load and the load's run moves on to dispatched."""
+    name = load.refs.shipment_id or load.id
+    files = [a for a in msg.attachments if not a.inline]
+    if load.status is not LoadStatus.BOOKED:
+        status = load.status.value.replace("_", " ")
+        return {"load_id": load.id, "offer_note": f"About load {name}, which is {status}."}
+    if not files:
+        note = f"The booked carrier writes about load {name}, no signed rate confirmation attached."
+        return {"load_id": load.id, "offer_note": note}
+    tenant = ctx.config.tenant_id
+    key = f"{tenant}:signed:{msg.message_id}"
+    if services.document_store is not None and not idempotency.get(f"{key}:kept"):
+        refs = [await services.document_store.put(tenant, load.id, kind="rate_confirmation_signed",
+                                                  filename=a.filename, mime_type=a.mime_type,
+                                                  content=a.content) for a in files]  # fmt: skip
+        await _add_documents(ctx, load.id, refs)
+        idempotency.put(f"{key}:kept", "kept")
+    await asyncio.to_thread(
+        services.events.add_event,
+        tenant,
+        load.id,
+        "rate_con_signed",
+        {"message_id": msg.message_id, "files": [a.filename for a in files]},
+        dedupe_key=f"rate_con_signed:{load.id}:{msg.message_id}",
+    )
+    if not idempotency.get(key):
+        carrier = load.carrier.label() if load.carrier else msg.sender
+        shown = ", ".join(a.filename for a in files)
+        text = (f"✍️ Load {name}: {carrier} sent the rate confirmation back ({shown}). "
+                "The load goes to dispatched.")  # fmt: skip
+        await services.notifier.notice(text, load)
+        idempotency.put(key, "sent")
+    return {"load_id": load.id, "rate_con_signed": True}
+
+
+async def _add_documents(ctx: TenderContext, load_id: str, refs: list[DocumentRef]) -> None:
+    storage = ctx.providers.storage
+    for _ in range(5):
+        load = await storage.get(load_id)
+        try:
+            await storage.upsert(load.model_copy(update={"documents": [*load.documents, *refs]}),
+                                 expected_version=load.version)  # fmt: skip
+            return
+        except ConflictError:
+            continue
+    raise ConflictError(f"load {load_id} kept changing; documents were not added")
 
 
 async def offer_kept(

@@ -125,11 +125,18 @@ def offer_id(source: str) -> str:
     return "of_" + hashlib.sha256(source.encode()).hexdigest()[:20]
 
 
-def offer_from_email(load: Load, msg: MailMessage, reading: OfferReading) -> Offer | None:
+def offer_from_email(
+    load: Load, msg: MailMessage, reading: OfferReading, answering: Offer | None = None
+) -> Offer | None:
+    """`answering`: the offer we countered, when the email answers our counter: the
+    carrier is the same, whatever the reply repeats of it."""
     if not reading.is_offer or not reading.amount_usd or reading.amount_usd <= 0:
         return None
     mc, dot = _digits(reading.mc_number), _digits(reading.dot_number)
-    name = reading.carrier_name or msg.sender_name or (f"MC {mc}" if mc else msg.sender)
+    if answering is not None and not (mc or dot):
+        mc, dot = answering.mc_number, answering.dot_number
+    name = (reading.carrier_name or (answering.party_name if answering else None)
+            or msg.sender_name or (f"MC {mc}" if mc else msg.sender))  # fmt: skip
     return Offer(
         id=offer_id(msg.message_id),
         load_id=load.id,
@@ -139,7 +146,7 @@ def offer_from_email(load: Load, msg: MailMessage, reading: OfferReading) -> Off
         amount=Decimal(str(reading.amount_usd)),
         channel="email",
         contact_email=reading.contact_email or msg.sender,
-        contact_phone=reading.contact_phone,
+        contact_phone=reading.contact_phone or (answering.contact_phone if answering else None),
         message_id=msg.message_id,
         notes=reading.notes,
         received_at=msg.received_at,
@@ -173,24 +180,36 @@ async def open_loads(storage: LoadRepository, now: datetime | None = None) -> li
     )
 
 
-async def load_by_ref(storage: LoadRepository, ref: str) -> list[Load]:
-    """Open loads a dispatcher's or carrier's reference names."""
+async def load_by_ref(
+    storage: LoadRepository, ref: str, statuses: Iterable[LoadStatus] = OPEN_FOR_OFFERS
+) -> list[Load]:
+    """Recent loads in these statuses that a dispatcher's or carrier's reference names."""
     ref = ref.strip().lstrip("#")
-    return [load for load in await open_loads(storage) if ref.lower() in
-            {r.lower() for r in refs_of(load)}]  # fmt: skip
+    since = datetime.now(UTC) - LOOKBACK
+    found = await storage.find(LoadQuery(statuses=list(statuses), created_after=since, limit=1000))
+    return [load for load in found if ref.lower() in {r.lower() for r in refs_of(load)}]
 
 
-async def link(
-    storage: LoadRepository,
-    msg: MailMessage,
-    answers: Callable[[list[str]], Awaitable[str | None]],
-) -> tuple[Load | None, str]:
-    """(the load, how it was found), or (None, why not)."""
-    thread = [*msg.references, *([msg.in_reply_to] if msg.in_reply_to else [])]
-    if load_id := await answers(thread):
-        return await storage.get(load_id), "an answer to our mail about it"
+async def linkable(storage: LoadRepository, sender: str) -> list[Load]:
+    """Loads a carrier's email may be about: the open ones, and those booked with
+    this very sender (the signed rate confirmation coming back)."""
+    since = datetime.now(UTC) - LOOKBACK
+    statuses = [*OPEN_FOR_OFFERS, LoadStatus.BOOKED]
+    found = await storage.find(LoadQuery(statuses=statuses, created_after=since, limit=1000))
+    sender = sender.lower()
+    return [load for load in found if load.status in OPEN_FOR_OFFERS
+            or (load.carrier and (load.carrier.email or "").lower() == sender)]  # fmt: skip
+
+
+def mail_thread(msg: MailMessage) -> list[str]:
+    """The Message-IDs an email answers, oldest first."""
+    return [*msg.references, *([msg.in_reply_to] if msg.in_reply_to else [])]
+
+
+async def link(storage: LoadRepository, msg: MailMessage) -> tuple[Load | None, str]:
+    """(the load the email names, how it was found), or (None, why not)."""
     text = f"{msg.subject}\n{msg.body_text}"
-    named = [load for load in await open_loads(storage) if any(
+    named = [load for load in await linkable(storage, msg.sender) if any(
         _mentions(text, ref) for ref in refs_of(load))]  # fmt: skip
     if len(named) == 1:
         return named[0], "its reference in the email"

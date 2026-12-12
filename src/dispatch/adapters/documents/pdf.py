@@ -3,8 +3,8 @@
     providers:
       documents: [{provider: pdf}]
 
-Only the load sheet for now: what a dispatcher needs on one page to book a truck.
-Rate confirmations, BOLs and invoices follow with booking and billing.
+The load sheet (what a dispatcher needs on one page to book a truck) and the rate
+confirmation sent to the booked carrier. BOLs and invoices follow with billing.
 """
 
 from __future__ import annotations
@@ -156,6 +156,92 @@ def render_load_sheet(load: Load, *, company: dict[str, Any] | None = None) -> b
     return bytes(pdf.output())
 
 
+RATE_CON_TERMS = (
+    "The carrier agrees to haul the load above for the rate stated, all in. Any change to "
+    "the rate, the stops or the times is valid only when confirmed in writing by both sides.",
+    "The carrier keeps its operating authority, cargo and liability insurance in force for "
+    "the whole trip, does not re-broker the load and tells the broker of any delay at once.",
+    "Payment follows the signed rate confirmation, the signed bill of lading and the proof "
+    "of delivery.",
+)
+
+
+def _header(pdf: _Sheet, company: dict[str, Any], title: str) -> None:
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 7, latin1(company.get("name") or ""), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_font("Helvetica", size=8)
+    mc = f"MC {company['mc_number']}" if company.get("mc_number") else None
+    contact = " | ".join(latin1(x) for x in (company.get("contact"), company.get("email"), mc) if x)
+    pdf.cell(0, 4, contact, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.ln(2)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 9, title, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+
+def render_rate_con(load: Load, *, company: dict[str, Any] | None = None) -> bytes:
+    """What the booked carrier signs: who hauls what, where, when, for how much. The
+    customer's rate is not on it."""
+    carrier = load.carrier
+    if carrier is None:
+        raise ValueError(f"load {load.id} has no booked carrier")
+    company = company or {}
+    pdf = _Sheet(f"{load.id} - rate confirmation for offer {carrier.offer_id} - "
+                 f"generated {utcnow():%Y-%m-%d %H:%M} UTC")  # fmt: skip
+    _header(pdf, company, "RATE CONFIRMATION")
+
+    pdf.heading(f"Load {load.refs.shipment_id or load.id}")
+    equipment = EQUIPMENT_NAMES[load.equipment] if load.equipment else "-"
+    if load.equipment and load.equipment_length_ft:
+        equipment = f"{load.equipment_length_ft}' {equipment}"
+    pdf.pairs(
+        [
+            ("Booked", _when(carrier.booked_at)),
+            ("Lane", load.lane()),
+            ("Equipment", equipment),
+            ("Commodity", load.commodity or "-"),
+            ("Weight", f"{load.weight_lbs:,} lbs" if load.weight_lbs is not None else "-"),
+            ("Dispatcher", load.assigned_dispatcher or "-"),
+        ]
+    )
+    pdf.heading("Carrier")
+    pdf.pairs(
+        [
+            ("Name", carrier.name),
+            ("MC", carrier.mc_number or "-"),
+            ("DOT", carrier.dot_number or "-"),
+            ("Email", carrier.email or "-"),
+            ("Phone", carrier.phone or "-"),
+        ]
+    )
+    pdf.heading("Rate")
+    pdf.set_font("Helvetica", "B", 12)
+    rate = f"{_money(carrier.rate)} {load.rates.currency} all in"
+    pdf.cell(0, 7, latin1(rate), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    for stop in load.stops:
+        _stop(pdf, stop)
+    if load.refs.po_numbers:
+        pdf.heading("References")
+        pdf.pairs([("PO", ", ".join(load.refs.po_numbers))])
+    pdf.heading("Terms")
+    pdf.set_font("Helvetica", size=8)
+    for term in RATE_CON_TERMS:
+        pdf.multi_cell(0, 4, latin1(term), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.ln(1)
+    pdf.ln(6)
+    width = (pdf.w - pdf.l_margin - pdf.r_margin) / 2
+    pdf.set_font("Helvetica", size=9)
+    for line in ("Broker: " + str(company.get("name") or ""), "Carrier: " + carrier.name):
+        pdf.cell(width, 5, pdf.fit(line, width))
+    pdf.ln(12)
+    for _ in range(2):
+        pdf.cell(width, 5, "Signature: ______________________")
+    pdf.ln(7)
+    for _ in range(2):
+        pdf.cell(width, 5, "Name, date: _____________________")
+    return bytes(pdf.output())
+
+
 def _stop(pdf: _Sheet, stop: Stop) -> None:
     kind = "Pickup" if stop.type is StopType.PICKUP else "Delivery"
     facility, address = stop.facility, stop.facility.address
@@ -188,13 +274,14 @@ class PdfDocuments:
         self.company = company
 
     async def render(self, kind: DocumentKind, load: Load) -> RenderedDocument:
-        if kind != "load_sheet":
+        renderers = {"load_sheet": render_load_sheet, "rate_confirmation": render_rate_con}
+        if kind not in renderers:
             raise CapabilityNotSupportedError(f"pdf documents: {kind} is not available yet")
-        content = await asyncio.to_thread(render_load_sheet, load, company=self.company)
+        content = await asyncio.to_thread(renderers[kind], load, company=self.company)
         name = load.refs.shipment_id or load.id
         return RenderedDocument(
             kind=kind,
-            filename=f"load_sheet_{name}.pdf",
+            filename=f"{kind}_{name}.pdf",
             mime_type="application/pdf",
             content=content,
         )

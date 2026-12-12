@@ -18,12 +18,12 @@ from typing import Any, Literal, Protocol
 from dispatch.adapters.messaging.telegram import Button, TelegramBot, escape
 from dispatch.adapters.storage.sheets_layout import EQUIPMENT_NAMES
 from dispatch.config import TenantConfig
-from dispatch.domain import EquipmentType, Load
+from dispatch.domain import EquipmentType, Load, Offer
 from dispatch.flows.base import ApprovalRequest
 from dispatch.infra.system_db import SystemDB
 from dispatch.ports.base import Port
 from dispatch.ports.documents import RenderedDocument
-from dispatch.tools.replies import accept_text, decline_text
+from dispatch.tools.replies import accept_text, counter_text, decline_text
 
 log = logging.getLogger(__name__)
 
@@ -238,10 +238,12 @@ def _post_card(args: dict[str, Any], load: Load | None, boards: Sequence[str]) -
     return f"Post load {load.refs.shipment_id or load.id} to {where}?", lines
 
 
-def _offer_money(load: Load, offered: Decimal | None) -> list[str]:
+def _offer_money(
+    load: Load, offered: Decimal | None, label: str = "Carriers are offered"
+) -> list[str]:
     """What carriers would be offered against what the tender pays and the price check."""
     lines = []
-    money = [f"Carriers are offered {_money(offered)}"] if offered is not None else []
+    money = [f"{label} {_money(offered)}"] if offered is not None else []
     if (pays := _tender_pays(load)) is not None:
         money.append(f"tender pays {_money(pays)}")
         if offered is not None:
@@ -307,12 +309,73 @@ def _generic_card(action: str, args: dict[str, Any], load: Load | None) -> Card:
     return f"Allow {action.replace('_', ' ')}{subject}?", lines
 
 
+def _offer_of(args: dict[str, Any], load: Load | None) -> Offer | None:
+    if load is None:
+        return None
+    return next((o for o in load.offers if o.id == args.get("offer_id")), None)
+
+
+VETTING_MARKS = {"pass": "✅", "warn": "⚠️", "fail": "⛔"}
+
+
+def vetting_line(offer: Offer) -> str:
+    report = offer.vetting
+    if report is None:
+        return "⚠️ Not vetted yet"
+    verdict = report.verdict.value
+    reasons = f": {'; '.join(report.reasons)}" if report.reasons else ""
+    return escape(f"{VETTING_MARKS[verdict]} Vetting ({report.provider}): {verdict}{reasons}")
+
+
+def _their_offer(offer: Offer) -> str:
+    how = f"by email from {offer.contact_email}" if offer.channel == "email" else offer.channel
+    if offer.entered_by:
+        how = f"entered by {offer.entered_by}"
+    return escape(f"Their offer {_money(offer.amount)} from {offer.carrier()}, {how}")
+
+
+def _counter_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    offer = _offer_of(args, load)
+    if load is None or offer is None:
+        return None
+    try:
+        amount = Decimal(str(args.get("amount"))).quantize(Decimal("0.01"))
+    except ArithmeticError:
+        return None
+    lines = [_trip(load), _their_offer(offer), vetting_line(offer)]
+    lines += _offer_money(load, amount, "We offer")
+    text = counter_text(load, offer, amount, args.get("note"))
+    lines += [f"✉️ Approve emails {escape(offer.contact_email or '?')}:", f"<i>{escape(text)}</i>"]
+    name = load.refs.shipment_id or load.id
+    return f"Counter {offer.carrier()} on load {name} with {_money(amount)}?", lines
+
+
+def _book_card(args: dict[str, Any], load: Load | None, _: Sequence[str]) -> Card | None:
+    offer = _offer_of(args, load)
+    if load is None or offer is None:
+        return None
+    lines = [_trip(load), _their_offer(offer), vetting_line(offer)]
+    lines += _offer_money(load, offer.amount, "Carrier gets")
+    if offer.contact_email:
+        lines.append(f"📄 The rate confirmation goes to {escape(offer.contact_email)}.")
+    else:
+        lines.append("📄 No email: send the rate confirmation to the carrier yourself.")
+    if live := _live_postings(load):
+        lines.append(escape("Comes off the boards: " + ", ".join(live)))
+    name = load.refs.shipment_id or load.id
+    legal = offer.vetting.legal_name if offer.vetting else None
+    who = offer.model_copy(update={"party_name": legal}).carrier() if legal else offer.carrier()
+    return f"Book {who} on load {name} for {_money(offer.amount)}?", lines
+
+
 APPROVAL_CARDS: dict[str, CardBuilder] = {
     "accept_tender": _accept_card,
     "decline_tender": _decline_card,
     "post_load": _post_card,
     "update_posting": _update_posting_card,
     "remove_postings": _remove_postings_card,
+    "counter_offer": _counter_card,
+    "book_carrier": _book_card,
     "send_message": _message_card,
 }
 

@@ -21,8 +21,8 @@ from dispatch.flows.tender_graph import open_flow
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.system_db import SystemDB, approval_cards
 from dispatch.notify import TelegramNotifier
-from dispatch.ports.base import AuthenticationError, Port, PortError
-from dispatch.ports.mail import MailMessage
+from dispatch.ports.base import AuthenticationError, Capability, Port, PortError
+from dispatch.ports.mail import Attachment, MailMessage, OutgoingMail
 from dispatch.ports.storage import LoadQuery
 from dispatch.worker import OFFSET_COUNTER, START_COUNTER, Worker
 from tests.conftest import fixture_text, make_config, make_email
@@ -610,14 +610,42 @@ def texts_to(world: World, chat: str) -> list[str]:
     return [m["text"] for m in world.telegram.sent("sendMessage") if m["chat_id"] == chat]
 
 
+CARRIER = "joe@swift-haul.example"
+
+
+def carrier_writes(
+    world: World,
+    message_id: str,
+    body: str,
+    *,
+    in_reply_to: str | None = None,
+    attachments: list[Attachment] | None = None,
+) -> None:
+    world.mailbox.inbox.append(MailMessage(
+        message_id=message_id, sender=CARRIER, sender_name="Joe Carrier",
+        subject="Re: Load 30100001", body_text=body, received_at=datetime.now(UTC),
+        in_reply_to=in_reply_to, references=[in_reply_to] if in_reply_to else [],
+        attachments=attachments or [],
+    ))  # fmt: skip
+
+
+def sent_mail(world: World) -> list[OutgoingMail]:
+    """Mail to carriers (the tender reply to the shipper left out)."""
+    mail = world.worker.flow.providers.first(Port.MAIL, Capability.MAIL_SEND)
+    assert isinstance(mail, MockMailbox)
+    return [m for m in mail.outbox if CARRIER in m.to]
+
+
+def approve_last_card(world: World, who: int = ANNA) -> dict[str, object]:
+    card = cards_sent(world.telegram)[-1]
+    world.telegram.press(who, dict(world.telegram.buttons(card))["✅ Approve"], card)
+    return card
+
+
 async def test_a_carrier_email_wakes_the_load_run(world: World) -> None:
     load = await open_for_offers(world)
     before = len(world.telegram.sent("sendMessage"))
-    world.mailbox.inbox.append(MailMessage(
-        message_id="<offer-1@carrier.example>", sender="joe@swift-haul.example",
-        sender_name="Joe Carrier", subject="Re: Load 30100001",
-        body_text="We can do it for $1,900 all in. MC 123456", received_at=datetime.now(UTC),
-    ))  # fmt: skip
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900 all in. MC 123456")
     assert await world.worker.poll_mail_once() == 1
     stored = await loads_of(world)
     assert stored[0].status is LoadStatus.OFFERS and len(stored[0].offers) == 1
@@ -628,11 +656,20 @@ async def test_a_carrier_email_wakes_the_load_run(world: World) -> None:
     (event,) = world.db.pending_events("test")
     assert (event.kind, event.load_id) == ("offer", load.id)
 
-    assert await world.worker.events_pass() == 1  # the run took it and waits for more
+    # vetted (MC …6 passes the mock), above the max buy: a counter at the max buy
+    assert await world.worker.events_pass() == 1
     assert world.db.pending_events("test") == []
     outcome = await world.worker.flow.status(load_thread_id("test", load.id))
-    assert outcome is not None and outcome.waiting_for == ["offer"]
-    assert len(world.telegram.sent("sendMessage")) == before + 1  # no summary on top
+    assert outcome is not None and outcome.status == "paused"
+    assert [a.action for a in outcome.approvals] == ["counter_offer"]
+    card = cards_sent(world.telegram)[-1]
+    assert card["text"].startswith(
+        "🔔 <b>Counter Joe Carrier (MC 123456) on load 30100001 with $805.00?</b>"
+    )
+    assert "✅ Vetting (mock): pass" in card["text"] and f"Approve emails {CARRIER}" in card["text"]
+    (stored,) = await loads_of(world)
+    assert stored.status is LoadStatus.CARRIER_VETTED
+    assert stored.offers[0].vetting is not None and stored.offers[0].vetting.verdict == "pass"
 
 
 async def test_dispatchers_enter_phone_offers(world: World) -> None:
@@ -677,3 +714,126 @@ async def test_offer_command_replies(world: World, user: int, text: str, reply: 
     await world.worker.poll_telegram_once()
     assert texts_to(world, str(user))[-1].startswith(reply)
     assert (await loads_of(world))[0].offers == []
+
+
+# --- booking ---------------------------------------------------------------------------
+
+
+async def booked_load(world: World) -> tuple[Load, OutgoingMail]:
+    """An offer at the target buy or below: booked on approval; the rate con mail."""
+    load = await open_for_offers(world)
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $700 all in. MC 123456")
+    await world.worker.poll_mail_once()
+    assert await world.worker.events_pass() == 1
+    card = approve_last_card(world)
+    assert card["text"].startswith(
+        "🔔 <b>Book Mock Carrier 3456 LLC (MC 123456) on load 30100001 for $700.00?</b>"
+    )
+    assert f"rate confirmation goes to {CARRIER}" in card["text"]
+    assert "Comes off the boards: mockboard mockboard-00001" in card["text"]
+    await world.worker.poll_telegram_once()
+    (rate_con,) = sent_mail(world)
+    return await world.worker.flow.providers.storage.get(load.id), rate_con
+
+
+async def test_a_good_offer_is_booked_and_the_signed_rate_con_dispatches_it(world: World) -> None:
+    load, rate_con = await booked_load(world)
+    assert load.status is LoadStatus.BOOKED and load.rates.buy_rate == 700
+    assert load.carrier is not None and load.carrier.label() == "Mock Carrier 3456 LLC (MC 123456)"
+    assert [p.status for p in load.postings] == ["removed"]
+    assert [d.kind for d in load.documents][-1] == "rate_confirmation"
+    assert rate_con.to == [CARRIER] and rate_con.in_reply_to == "<offer-1@carrier.example>"
+    assert rate_con.subject.startswith("Rate confirmation - load 30100001")
+    (pdf,) = rate_con.attachments
+    assert pdf.filename == "rate_confirmation_30100001.pdf" and pdf.content.startswith(b"%PDF")
+    assert rate_con.message_id == f"<ratecon.{load.id}.{load.carrier.offer_id}@dispatch.invalid>"
+    summary = texts_to(world, "1001")[-1]
+    assert summary.startswith("Shipment 30100001: booked")
+    assert "carrier Mock Carrier 3456 LLC (MC 123456) at $700.00" in summary
+    outcome = await world.worker.flow.status(load_thread_id("test", load.id))
+    assert outcome is not None and outcome.waiting_for == ["rate_con_signed", "dispatched", "offer"]
+
+    signed = Attachment(filename="signed.pdf", mime_type="application/pdf", content=b"%PDF-1.7 x")
+    carrier_writes(world, "<signed@carrier.example>", "Signed, attached.",
+                   in_reply_to=rate_con.message_id, attachments=[signed])  # fmt: skip
+    await world.worker.poll_mail_once()
+    assert texts_to(world, "1001")[-1].startswith(
+        "✍️ Load 30100001: Mock Carrier 3456 LLC (MC 123456) sent the rate confirmation back "
+        "(signed.pdf)."
+    )
+    assert await world.worker.events_pass() == 1
+    stored = await world.worker.flow.providers.storage.get(load.id)
+    assert stored.status is LoadStatus.DISPATCHED
+    assert "rate_confirmation_signed" in [d.kind for d in stored.documents]
+    assert texts_to(world, "1001")[-1].startswith("Shipment 30100001: dispatched")
+    outcome = await world.worker.flow.status(load_thread_id("test", load.id))
+    assert outcome is not None and outcome.status == "finished"
+    assert len(sent_mail(world)) == 1  # nothing was sent twice
+
+
+async def test_a_counter_offer_goes_by_email_and_the_answer_is_booked(world: World) -> None:
+    load = await open_for_offers(world)
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+    await world.worker.poll_mail_once()
+    await world.worker.events_pass()
+    approve_last_card(world)  # the counter at the max buy
+    await world.worker.poll_telegram_once()
+    (counter,) = sent_mail(world)
+    first = (await world.worker.flow.providers.storage.get(load.id)).offers[0]
+    assert counter.to == [CARRIER] and counter.in_reply_to == "<offer-1@carrier.example>"
+    assert counter.message_id == f"<counter.{first.id}.80500@dispatch.invalid>"
+    assert "We can do $805.00 all in." in counter.body_text
+    assert first.countered == 805
+
+    carrier_writes(world, "<offer-2@carrier.example>", "OK, $805 works. MC 123456",
+                   in_reply_to=counter.message_id)  # fmt: skip
+    await world.worker.poll_mail_once()
+    record = world.db.get_message("test", "<offer-2@carrier.example>")
+    assert record is not None and record.load_id == load.id
+    assert await world.worker.events_pass() == 1
+    card = approve_last_card(world)  # countered once already: the answer at the max buy is booked
+    assert "Book Mock Carrier 3456 LLC (MC 123456) on load 30100001 for $805.00?" in card["text"]
+    await world.worker.poll_telegram_once()
+    stored = await world.worker.flow.providers.storage.get(load.id)
+    assert stored.status is LoadStatus.BOOKED and stored.rates.buy_rate == 805
+    vetting = world.worker.flow.providers.first(Port.VETTING, Capability.CARRIER_VET)
+    assert vetting.count("vet") == 1  # the second offer reused the fresh vetting
+    assert [m.subject.split(" - ")[0] for m in sent_mail(world)] == [
+        counter.subject.split(" - ")[0],
+        "Rate confirmation",
+    ]
+
+
+@pytest.mark.parametrize(("mc", "verdict"), [("123451", "warn"), ("123450", "fail")])
+async def test_a_carrier_that_did_not_pass_is_not_booked(
+    world: World, mc: str, verdict: str
+) -> None:
+    load = await open_for_offers(world)
+    before = len(cards_sent(world.telegram))
+    carrier_writes(world, "<offer-1@carrier.example>", f"We can do it for $700. MC {mc}")
+    await world.worker.poll_mail_once()
+    assert await world.worker.events_pass() == 1
+    assert len(cards_sent(world.telegram)) == before  # nothing to approve
+    (stored,) = await loads_of(world)
+    assert stored.status is LoadStatus.OFFERS and stored.offers[0].vetting.verdict == verdict  # type: ignore[union-attr]
+    outcome = await world.worker.flow.status(load_thread_id("test", load.id))
+    assert outcome is not None and outcome.waiting_for == ["offer"]
+
+
+async def test_dispatchers_mark_booked_loads_dispatched(world: World) -> None:
+    load, _ = await booked_load(world)
+    tg = world.telegram
+    for who, text in ((STRANGER, "/dispatched 30100001"), (BORIS, "/dispatched"),
+                      (BORIS, "/dispatched 99999999")):  # fmt: skip
+        tg.say(who, text)
+    tg.say(BORIS, "/dispatched 30100001")
+    await world.worker.poll_telegram_once()
+    assert texts_to(world, str(STRANGER))[-1] == "Only dispatchers can mark loads dispatched."
+    assert texts_to(world, "1002")[-3:] == [
+        "Usage: /dispatched &lt;load ref&gt;",
+        "No booked load matches 99999999.",
+        "🚚 Load 30100001 goes to dispatched.",
+    ]
+    assert await world.worker.events_pass() == 1
+    stored = await world.worker.flow.providers.storage.get(load.id)
+    assert stored.status is LoadStatus.DISPATCHED

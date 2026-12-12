@@ -50,6 +50,7 @@ from dispatch.flows.structured import structured_call
 from dispatch.infra.audit import AuditSink, MemoryAuditLog
 from dispatch.infra.checkpointer import open_checkpointer
 from dispatch.infra.idempotency import IdempotencyStore, MemoryIdempotencyStore, Outbox
+from dispatch.infra.mail_links import MailLink
 from dispatch.intake import LOAD_CATEGORIES, LlmTriager, MailCategory, Triage
 from dispatch.ports.mail import MailMessage
 from dispatch.registry import Providers, build_providers
@@ -65,7 +66,14 @@ from dispatch.tools import Tool, build_tools
 
 __all__ = ["ModelFactory", "TenderFlow", "open_flow"]
 
-TENDER_AGENTS = ("intake", "extraction", "offer_intake", "shipper_desk", "loadboard")
+TENDER_AGENTS = (
+    "intake",
+    "extraction",
+    "offer_intake",
+    "shipper_desk",
+    "loadboard",
+    "negotiation",
+)
 VALUES = (
     "category",
     "intake_source",
@@ -79,6 +87,8 @@ VALUES = (
     "offer_id",
     "offer_source",
     "offer_note",
+    "answers",
+    "rate_con_signed",
 )
 # Errors that end a run as "failed" instead of crashing the caller.
 RUN_FAILURES = (
@@ -104,6 +114,8 @@ class TenderState(TypedDict, total=False):
     offer_id: str | None  # a carrier's offer kept on the load
     offer_source: str | None  # how it was read: template | llm
     offer_note: str | None  # why a carrier's email left no offer
+    answers: str | None  # the purpose of our mail it answers (mail_links)
+    rate_con_signed: bool | None  # the booked carrier sent the rate confirmation back
 
 
 def _run_config(thread_id: str) -> Any:
@@ -156,10 +168,18 @@ class TenderFlow:
         self.idempotency = idempotency or MemoryIdempotencyStore()
         self.outbox = Outbox(self.idempotency, self.audit, config.tenant_id)
         self.ctx = tender.TenderContext(config, providers, prefer_llm)
-        names = dict.fromkeys(n for s in (tender.SHIPPER_DESK, tender.LOADBOARD) for n in s.tools)
-        self.tools: dict[str, Tool] = {
-            t.name: t for t in build_tools(providers, config, names, outbox=self.outbox)
-        }
+        specs = (tender.SHIPPER_DESK, tender.LOADBOARD, tender.NEGOTIATION)
+        names = dict.fromkeys(n for s in specs for n in s.tools)
+        built = build_tools(
+            providers,
+            config,
+            names,
+            outbox=self.outbox,
+            document_store=self.services.document_store,
+            renderer=inbound.renderer_for(self.ctx, self.services),
+            mail_links=self.services.mail_links,
+        )
+        self.tools: dict[str, Tool] = {t.name: t for t in built}
         self._model_factory = model_factory or (
             lambda agent: build_chat_model(config.langchain.model_for(agent))
         )
@@ -227,10 +247,10 @@ class TenderFlow:
 
         async def intake(state: TenderState) -> TenderState:
             msg = email_of(state)
-            if load_id := await inbound.answered_load(ctx, services, msg):
+            if link := await inbound.mail_link(ctx, services, msg):
                 return {"category": MailCategory.CARRIER_MESSAGE.value, "intake_source": "thread",
                         "triage_reason": "an answer to our mail about the load",
-                        "load_id": load_id}  # fmt: skip
+                        "load_id": link.load_id, "answers": link.purpose}  # fmt: skip
             values = await inbound.classify(msg, llm_triage, ctx.ocr_source)
             return TenderState(**values)  # type: ignore[typeddict-item]
 
@@ -243,8 +263,10 @@ class TenderFlow:
             return "notice" if category in inbound.NOTICE_CATEGORIES else END
 
         async def offer(state: TenderState) -> TenderState:
+            answers = state.get("answers")
+            link = MailLink(state.get("load_id") or "", answers) if answers else None
             values = await inbound.take_offer(
-                ctx, services, self.idempotency, email_of(state), read_offer, state.get("load_id")
+                ctx, services, self.idempotency, email_of(state), read_offer, link
             )
             return TenderState(**values)  # type: ignore[typeddict-item]
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -11,22 +12,43 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
+from dispatch.adapters.documents.pdf import PdfDocuments
 from dispatch.config import TenantConfig
-from dispatch.domain import EquipmentType, Load, LoadPosting, LoadStatus, transition
+from dispatch.domain import (
+    BookedCarrier,
+    EquipmentType,
+    Load,
+    LoadPosting,
+    LoadStatus,
+    Offer,
+    VettingVerdict,
+    transition,
+)
+from dispatch.domain.models import utcnow
 from dispatch.domain.status import ON_THE_BOARDS
+from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.idempotency import Outbox
+from dispatch.infra.mail_links import MailLinks
 from dispatch.ports.base import Capability, ConflictError, NotFoundError
 from dispatch.ports.base import Port as P
+from dispatch.ports.documents import DocumentRenderer
 from dispatch.ports.loadboard import PostingRequest, SearchCriteria
-from dispatch.ports.mail import OutgoingMail
+from dispatch.ports.mail import Attachment, OutgoingMail
 from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
 from dispatch.postings import board_name, change_rate, live, take_down
 from dispatch.pricing import price_load
 from dispatch.registry import Providers
 from dispatch.tools.base import PolicyArgsFn, Tool, ToolFn, make_tool
-from dispatch.tools.replies import accept_text, decline_text
-from dispatch.tools.summaries import load_summary, price_summary, to_json
+from dispatch.tools.replies import (
+    accept_text,
+    counter_subject,
+    counter_text,
+    decline_text,
+    rate_con_subject,
+    rate_con_text,
+)
+from dispatch.tools.summaries import load_summary, offers_summary, price_summary, to_json
 
 log = logging.getLogger(__name__)
 
@@ -36,11 +58,31 @@ LoadId = Annotated[str, Field(description="Load id, e.g. ld_0123abcd")]
 @dataclass(frozen=True)
 class ToolEnv:
     """What tools are built over: providers, the tenant config and the outbox for
-    the external actions a tool takes besides its own call."""
+    the external actions a tool takes besides its own call; where documents are kept
+    and mail about loads is remembered (None: not kept)."""
 
     providers: Providers
     config: TenantConfig
     outbox: Outbox
+    document_store: LocalDocumentStore | None = None
+    renderer: DocumentRenderer | None = None
+    mail_links: MailLinks | None = None
+
+    def render(self) -> DocumentRenderer:
+        if self.renderer is not None:
+            return self.renderer
+        company = self.config.company.model_dump()
+        return PdfDocuments(tenant_id=self.config.tenant_id, company=company)
+
+    def message_id(self, local: str) -> str:
+        """A stable Message-ID: a resend is recognizable, answers find the load."""
+        domain = (self.config.company.email or "").rpartition("@")[2] or "dispatch.invalid"
+        return f"<{local}@{domain}>"
+
+    async def link_mail(self, message_id: str, load_id: str, purpose: str) -> None:
+        if self.mail_links is not None:
+            links, tenant = self.mail_links, self.config.tenant_id
+            await asyncio.to_thread(links.link_mail, tenant, message_id, load_id, purpose)
 
 
 @dataclass(frozen=True)
@@ -332,6 +374,217 @@ async def _record_postings(providers: Providers, load_id: str, postings: list[Lo
     raise ConflictError(f"load {load_id} kept changing; postings {postings} were not saved")
 
 
+# --- carriers' offers --------------------------------------------------------------------
+
+OfferId = Annotated[str, Field(description="Offer id from list_offers, e.g. of_0123abcd")]
+
+
+def _offer(load: Load, offer_id: str) -> Offer:
+    found = next((o for o in load.offers if o.id == offer_id), None)
+    if found is None:
+        raise ValueError(f"load {load.id} has no offer {offer_id}; call list_offers")
+    return found
+
+
+async def _save(providers: Providers, load_id: str, change: Callable[[Load], Load]) -> Load:
+    """Apply a change to the stored load, again on a fresh copy after a conflict."""
+    for _ in range(5):
+        load = await providers.storage.get(load_id)
+        try:
+            return await providers.storage.upsert(change(load), expected_version=load.version)
+        except ConflictError:
+            continue
+    raise ConflictError(f"load {load_id} kept changing; the change was not saved")
+
+
+def _make_list_offers(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
+    async def list_offers(load_id: LoadId) -> str:
+        """The carriers' offers on the load, cheapest first: the amount, the carrier with
+        its MC/DOT, the vetting verdict with reasons, `we_countered` (our latest counter
+        to this carrier, if any) and `can_email` (a counter-offer goes by email). Also
+        the booked carrier, once there is one."""
+        return to_json(offers_summary(await providers.storage.get(load_id)))
+
+    return list_offers
+
+
+def _make_counter_offer(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
+    async def counter_offer(
+        load_id: LoadId,
+        offer_id: OfferId,
+        amount: Annotated[float, Field(description="Our all-in rate in USD for the carrier")],
+        note: Annotated[
+            str | None, Field(description="Optional sentence added to the email")
+        ] = None,
+    ) -> str:
+        """Answer a carrier's offer with a lower all-in rate, by email to the address the
+        offer came from. The carrier's reply comes back as a new offer on the load."""
+        load = await providers.storage.get(load_id)
+        offer = _offer(load, offer_id)
+        rate = Decimal(str(amount)).quantize(Decimal("0.01"))
+        if load.carrier is not None:
+            raise ValueError(f"the load is booked with {load.carrier.label()}")
+        if offer.contact_email is None:
+            raise ValueError(f"no email for {offer.carrier()}: a dispatcher counters by phone")
+        if rate <= 0 or rate >= offer.amount:
+            raise ValueError(f"a counter-offer is below their ${offer.amount:,.2f} and above 0")
+        mail_send = providers.first(P.MAIL, Capability.MAIL_SEND)
+        message_id = env.message_id(f"counter.{offer.id}.{int(rate * 100)}")
+        mail = OutgoingMail(
+            to=[offer.contact_email],
+            subject=counter_subject(load),
+            body_text=f"{counter_text(load, offer, rate, note)}\n\n{env.config.company.name}",
+            in_reply_to=offer.message_id,
+            message_id=message_id,
+        )
+        await env.link_mail(message_id, load_id, f"counter_offer:{offer.id}")
+
+        async def send() -> str:
+            return f"emailed to {offer.contact_email} ({await mail_send.send(mail)})"
+
+        sent = await env.outbox.once(
+            env.outbox.key(load_id, f"counter:{offer.id}:{rate}"),
+            "counter_offer", send, load_id=load_id,
+        )  # fmt: skip
+
+        def countered(current: Load) -> Load:
+            offers = [o.model_copy(update={"countered": rate, "countered_at": utcnow()})
+                      if o.id == offer.id else o for o in current.offers]  # fmt: skip
+            return current.model_copy(update={"offers": offers})
+
+        await _save(providers, load_id, countered)
+        return to_json({"load_id": load_id, "offer_id": offer.id, "countered": rate,
+                        "carrier": offer.carrier(), "email": sent})  # fmt: skip
+
+    return counter_offer
+
+
+def _book(load: Load, offer: Offer) -> Load:
+    """The load booked with the offer's carrier at the offer's amount."""
+    if offer.vetting is None:
+        raise ValueError(f"{offer.carrier()} is not vetted yet")
+    if offer.vetting.verdict is VettingVerdict.FAIL:
+        reasons = "; ".join(offer.vetting.reasons) or "no reason given"
+        raise ValueError(f"{offer.carrier()} failed vetting: {reasons}")
+    booked = load
+    if booked.status is LoadStatus.OFFERS:
+        booked = transition(booked, LoadStatus.CARRIER_VETTED)
+    booked = transition(booked, LoadStatus.BOOKED)
+    carrier = BookedCarrier(
+        offer_id=offer.id,
+        name=offer.vetting.legal_name or offer.party_name,
+        mc_number=offer.mc_number,
+        dot_number=offer.dot_number,
+        email=offer.contact_email,
+        phone=offer.contact_phone,
+        rate=offer.amount,
+        vetting=offer.vetting,
+    )
+    rates = booked.rates.model_copy(update={"buy_rate": offer.amount})
+    return booked.model_copy(update={"carrier": carrier, "rates": rates})
+
+
+async def _rate_con(env: ToolEnv, load: Load) -> tuple[Load, Attachment]:
+    """The rate confirmation, kept with the load once (a retry reuses it)."""
+    store, tenant = env.document_store, env.config.tenant_id
+    kept = next((d for d in load.documents if d.kind == "rate_confirmation"), None)
+    if kept is not None and store is not None:
+        content = await store.get(kept)
+        return load, Attachment(filename=kept.filename, mime_type=kept.mime_type, content=content)
+    doc = await env.render().render("rate_confirmation", load)
+    if store is not None:
+        ref = await store.put(tenant, load.id, kind="rate_confirmation", filename=doc.filename,
+                              mime_type=doc.mime_type, content=doc.content)  # fmt: skip
+
+        def kept_with(current: Load) -> Load:
+            return current.model_copy(update={"documents": [*current.documents, ref]})
+
+        load = await _save(env.providers, load.id, kept_with)
+    return load, Attachment(filename=doc.filename, mime_type=doc.mime_type, content=doc.content)
+
+
+def _make_book_carrier(env: ToolEnv) -> ToolFn:
+    providers = env.providers
+
+    async def book_carrier(load_id: LoadId, offer_id: OfferId) -> str:
+        """Book the carrier of this offer at the offered amount: the load becomes booked,
+        the rate confirmation is emailed to the carrier and the load comes off the load
+        boards. To book at a lower rate, counter first and book the offer that answers."""
+        load = await providers.storage.get(load_id)
+        offer = _offer(load, offer_id)
+        if load.carrier is not None and load.carrier.offer_id != offer.id:
+            raise ValueError(f"the load is already booked with {load.carrier.label()}")
+        if load.carrier is None:
+            load = await providers.storage.upsert(_book(load, offer), expected_version=load.version)
+        carrier = load.carrier
+        assert carrier is not None
+        load, pdf = await _rate_con(env, load)
+        sent = "no email for the carrier: send them the rate confirmation by hand"
+        if carrier.email and providers.with_capability(P.MAIL, Capability.MAIL_SEND):
+            mail_send = providers.first(P.MAIL, Capability.MAIL_SEND)
+            message_id = env.message_id(f"ratecon.{load.id}.{offer.id}")
+            mail = OutgoingMail(
+                to=[carrier.email],
+                subject=rate_con_subject(load),
+                body_text=f"{rate_con_text(load, carrier)}\n\n{env.config.company.name}",
+                in_reply_to=offer.message_id,
+                message_id=message_id,
+                attachments=[pdf],
+            )
+            await env.link_mail(message_id, load.id, f"rate_confirmation:{offer.id}")
+
+            async def send() -> str:
+                return f"emailed to {carrier.email} ({await mail_send.send(mail)})"
+
+            sent = await env.outbox.once(
+                env.outbox.key(load.id, f"rate_con:{offer.id}"),
+                "rate_confirmation", send, load_id=load.id,
+            )  # fmt: skip
+
+        async def down() -> str:
+            done = await take_down(providers, load)
+            gone = [f"{p.board} {p.posting_id}" for p in done.changed]
+            return "; ".join([", ".join(gone) or "none live", *done.problems])
+
+        postings = await env.outbox.once(
+            env.outbox.key(load.id, "postings_down"), "remove_postings", down, load_id=load.id
+        )
+        return to_json({"load_id": load.id, "status": load.status.value,
+                        "carrier": carrier.label(), "rate": carrier.rate,
+                        "rate_confirmation": sent, "postings_removed": postings})  # fmt: skip
+
+    return book_carrier
+
+
+def _offer_policy_args(env: ToolEnv) -> PolicyArgsFn:
+    """The offer's carrier and money: `vetting_verdict` (pass, warn, fail or unvetted),
+    `offer_amount`, and the amount at stake (the counter, else the offer) against the
+    price check, `rate_to_target` and `rate_to_max_buy`."""
+
+    async def fields(args: Mapping[str, Any]) -> dict[str, Any]:
+        load_id = _load_id_of(args)
+        try:
+            load = await env.providers.storage.get(load_id or "")
+            offer = _offer(load, str(args.get("offer_id")))
+            amount = Decimal(str(args["amount"])) if "amount" in args else offer.amount
+        except (NotFoundError, ValueError, ArithmeticError):
+            return {}
+        verdict = offer.vetting.verdict.value if offer.vetting else "unvetted"
+        found: dict[str, Any] = {"vetting_verdict": verdict, "offer_amount": float(offer.amount)}
+        price = load.pricing
+        for name, base in (("rate_to_target", price.target_buy if price else None),
+                           ("rate_to_max_buy", price.max_buy if price else None)):  # fmt: skip
+            if base:
+                found[name] = round(float(amount / base), 3)
+        return found
+
+    return fields
+
+
 def _make_search_loads(env: ToolEnv) -> ToolFn:
     providers = env.providers
 
@@ -411,6 +664,13 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             _post_policy_args,
         ),
         ToolSpec("remove_postings", Capability.REMOVE_POSTING, True, _make_remove_postings),
+        ToolSpec("list_offers", Capability.LOADS_READ, False, _make_list_offers),
+        ToolSpec(
+            "counter_offer", Capability.MAIL_SEND, True, _make_counter_offer, _offer_policy_args
+        ),
+        ToolSpec(
+            "book_carrier", Capability.LOADS_WRITE, True, _make_book_carrier, _offer_policy_args
+        ),
         ToolSpec("search_loads", Capability.SEARCH_LOADS, False, _make_search_loads),
         ToolSpec("vet_carrier", Capability.CARRIER_VET, False, _make_vet_carrier),
         ToolSpec("send_message", Capability.SEND_MESSAGE, True, _make_send_message),
@@ -429,9 +689,13 @@ def build_tools(
     names: Iterable[str],
     *,
     outbox: Outbox | None = None,
+    document_store: LocalDocumentStore | None = None,
+    renderer: DocumentRenderer | None = None,
+    mail_links: MailLinks | None = None,
 ) -> list[Tool]:
     """Tools in the given order, skipping those no configured provider can serve."""
-    env = ToolEnv(providers, config, outbox or Outbox(tenant_id=config.tenant_id))
+    env = ToolEnv(providers, config, outbox or Outbox(tenant_id=config.tenant_id),
+                  document_store, renderer, mail_links)  # fmt: skip
     caps = providers.capabilities()
     tools: list[Tool] = []
     for name in names:

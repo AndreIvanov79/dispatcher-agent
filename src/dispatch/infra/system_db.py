@@ -49,6 +49,7 @@ from sqlalchemy.exc import IntegrityError
 from dispatch.domain.models import utcnow
 from dispatch.infra.audit import AuditEntry
 from dispatch.infra.idempotency import Claim
+from dispatch.infra.mail_links import MailLink
 from dispatch.infra.sql import make_engine, write_transaction
 
 log = logging.getLogger("dispatch.audit")
@@ -507,17 +508,18 @@ class SystemDB:
         with write_transaction(self.engine) as conn:
             conn.execute(stmt)
 
-    def load_for_mail(self, tenant_id: str, message_ids: list[str]) -> str | None:
-        """The load an answer belongs to: the latest of its thread's Message-IDs we sent."""
+    def link_of(self, tenant_id: str, message_ids: list[str]) -> MailLink | None:
+        """What an answer belongs to: the latest of its thread's Message-IDs we sent."""
         if not message_ids:
             return None
+        links = mail_links.c
         with self.engine.connect() as conn:
             rows = conn.execute(
-                select(mail_links.c.message_id, mail_links.c.load_id).where(
-                    (mail_links.c.tenant_id == tenant_id) & mail_links.c.message_id.in_(message_ids)
+                select(links.message_id, links.load_id, links.purpose).where(
+                    (links.tenant_id == tenant_id) & links.message_id.in_(message_ids)
                 )
             ).all()
-        found = {row.message_id: row.load_id for row in rows}
+        found = {row.message_id: MailLink(row.load_id, row.purpose) for row in rows}
         return next((found[m] for m in reversed(message_ids) if m in found), None)
 
     # --- events ------------------------------------------------------------------------

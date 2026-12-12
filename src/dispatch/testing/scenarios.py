@@ -108,6 +108,45 @@ def loadboard(turns: list[Turn]) -> Action:
     raise ValueError(f"unexpected turn {last.kind}")
 
 
+def _whole(value: Any) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("1"), ROUND_HALF_UP))
+
+
+def negotiation(turns: list[Turn]) -> Action:
+    """The negotiation prompt's rules, deterministically."""
+    load_id, last = _load_id(turns), turns[-1]
+    if last.kind == "user":
+        return CallTool("list_offers", {"load_id": load_id})
+    if last.kind == "tool_result" and last.name == "list_offers" and not last.is_error:
+        if (listed := json.loads(last.text))["booked"]:
+            return Reply(f"Already booked with {listed['booked']['name']}.")
+        return CallTool("get_price", {"load_id": load_id})
+    if last.kind == "tool_result" and last.name == "get_price" and not last.is_error:
+        price = json.loads(last.text)
+        listed = next(t for t in turns if t.kind == "tool_result" and t.name == "list_offers")
+        passed = [o for o in json.loads(listed.text)["offers"]
+                  if o["vetting"] and o["vetting"]["verdict"] == "pass"]  # fmt: skip
+        if not passed or price["target_buy"] is None or price["max_buy"] is None:
+            return Reply("Waiting: no offer from a carrier that passed vetting.")
+        best = passed[0]  # cheapest first
+        amount = Decimal(str(best["amount"]))
+        target, ceiling = Decimal(str(price["target_buy"])), Decimal(str(price["max_buy"]))
+        may_counter = best["we_countered"] is None and best["can_email"]
+        book = CallTool("book_carrier", {"load_id": load_id, "offer_id": best["offer_id"]})
+        if amount <= target:
+            return book
+        if may_counter:
+            counter = _whole(target if amount <= ceiling else ceiling)
+            return CallTool("counter_offer", {"load_id": load_id, "offer_id": best["offer_id"],
+                                              "amount": counter})  # fmt: skip
+        if amount <= ceiling:
+            return book
+        return Reply(f"Waiting: {best['carrier']} asks {amount}, above the max buy.")
+    if last.kind == "tool_result":
+        return _finish(last, "Done: {name}.", "Not done")
+    raise ValueError(f"unexpected turn {last.kind}")
+
+
 def template_extraction(text: str) -> dict[str, Any]:
     """Answers like the extraction agent, using the template parsers (offline demo)."""
     parsed = run_template_parsers(text)
@@ -165,4 +204,8 @@ def fixed_extraction(payload: dict[str, Any]) -> Extractor:
     return lambda _text: payload
 
 
-SCENARIOS: dict[str, Scenario] = {"shipper_desk": shipper_desk, "loadboard": loadboard}
+SCENARIOS: dict[str, Scenario] = {
+    "shipper_desk": shipper_desk,
+    "loadboard": loadboard,
+    "negotiation": negotiation,
+}

@@ -28,7 +28,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 
-from dispatch.domain import Load
+from dispatch.domain import Carrier, Load
 from dispatch.domain.models import utcnow
 from dispatch.infra.sql import make_engine, write_transaction
 from dispatch.ports.base import Capability, ConflictError, NotFoundError
@@ -54,12 +54,24 @@ loads = Table(
     Index("loads_tenant_message", "tenant_id", "source_message_id"),
     Index("loads_tenant_shipment", "tenant_id", "shipment_id"),
 )
+carriers = Table(  # carriers we dealt with; the vetting is reused while fresh
+    "carriers",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False),
+    Column("mc_number", String),
+    Column("dot_number", String),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+    Index("carriers_tenant_mc", "tenant_id", "mc_number"),
+    Index("carriers_tenant_dot", "tenant_id", "dot_number"),
+)
 
 
 class SqlLoadRepository:
     provider: ClassVar[str] = "sql"
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
-        {Capability.LOADS_READ, Capability.LOADS_WRITE}
+        {Capability.LOADS_READ, Capability.LOADS_WRITE, Capability.CARRIERS}
     )
 
     def __init__(self, url: str, *, tenant_id: str, engine: Engine | None = None) -> None:
@@ -77,6 +89,14 @@ class SqlLoadRepository:
 
     async def find(self, query: LoadQuery) -> list[Load]:
         return await asyncio.to_thread(self._find, query)
+
+    async def upsert_carrier(self, carrier: Carrier) -> Carrier:
+        return await asyncio.to_thread(self._upsert_carrier, carrier)
+
+    async def find_carrier(
+        self, *, mc_number: str | None = None, dot_number: str | None = None
+    ) -> Carrier | None:
+        return await asyncio.to_thread(self._find_carrier, mc_number, dot_number)
 
     # --- implementation --------------------------------------------------------------
 
@@ -140,6 +160,38 @@ class SqlLoadRepository:
         stmt = stmt.order_by(loads.c.created_at, loads.c.id).limit(query.limit)
         with self.engine.connect() as conn:
             return [Load.model_validate_json(d) for d in conn.execute(stmt).scalars()]
+
+    def _upsert_carrier(self, carrier: Carrier) -> Carrier:
+        if carrier.tenant_id != self.tenant_id:
+            raise ValueError(f"carrier belongs to tenant {carrier.tenant_id!r}")
+        row = {"tenant_id": self.tenant_id, "mc_number": carrier.mc_number,
+               "dot_number": carrier.dot_number, "updated_at": utcnow().isoformat(),
+               "data": carrier.model_dump_json()}  # fmt: skip
+        with write_transaction(self.engine) as conn:
+            changed = conn.execute(
+                update(carriers)
+                .where(carriers.c.id == carrier.id, carriers.c.tenant_id == self.tenant_id)
+                .values(**row)
+            ).rowcount
+            if not changed:
+                conn.execute(insert(carriers).values(id=carrier.id, **row))
+        return carrier
+
+    def _find_carrier(self, mc_number: str | None, dot_number: str | None) -> Carrier | None:
+        with self.engine.connect() as conn:
+            for column, number in ((carriers.c.mc_number, mc_number),
+                                   (carriers.c.dot_number, dot_number)):  # fmt: skip
+                if not number:
+                    continue
+                data = conn.execute(
+                    select(carriers.c.data)
+                    .where(carriers.c.tenant_id == self.tenant_id, column == number)
+                    .order_by(carriers.c.updated_at.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if data is not None:
+                    return Carrier.model_validate_json(data)
+        return None
 
     @staticmethod
     def _row(load: Load) -> dict[str, Any]:

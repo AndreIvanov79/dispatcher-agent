@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -34,9 +34,15 @@ class LoadRepository(Provider, Protocol):
     async def find(self, query: LoadQuery) -> list[Load]: ...
 
 
-class CarrierRepository(Provider, Protocol):
-    async def get(self, carrier_id: str) -> Carrier: ...
+@runtime_checkable
+class CarrierRepository(Protocol):
+    """Carriers we dealt with, kept by the same backend as the loads when it can
+    (`Capability.CARRIERS`): a vetting is reused while it is fresh."""
 
-    async def upsert(self, carrier: Carrier) -> Carrier: ...
+    async def upsert_carrier(self, carrier: Carrier) -> Carrier: ...
 
-    async def find_by_mc(self, mc_number: str) -> Carrier | None: ...
+    async def find_carrier(
+        self, *, mc_number: str | None = None, dot_number: str | None = None
+    ) -> Carrier | None:
+        """By MC number, else by DOT number; None when unknown."""
+        ...

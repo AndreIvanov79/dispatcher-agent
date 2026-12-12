@@ -17,11 +17,21 @@ from typing import Any
 import pytest
 from sqlalchemy import delete
 
-from dispatch.adapters.storage.sql import loads
+from dispatch.adapters.storage.sql import carriers, loads
 from dispatch.config import ProviderConfig
-from dispatch.domain import Direction, Load, LoadRefs, LoadStatus, SourceRef, transition
-from dispatch.ports.base import ConflictError, NotFoundError, Port
-from dispatch.ports.storage import LoadQuery, LoadRepository
+from dispatch.domain import (
+    Carrier,
+    Direction,
+    Load,
+    LoadRefs,
+    LoadStatus,
+    SourceRef,
+    VettingReport,
+    VettingVerdict,
+    transition,
+)
+from dispatch.ports.base import Capability, ConflictError, NotFoundError, Port
+from dispatch.ports.storage import CarrierRepository, LoadQuery, LoadRepository
 from dispatch.registry import create_adapter
 from tests.sheets_fake import FakeWorksheet
 
@@ -59,6 +69,7 @@ def repository(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[LoadR
     if request.param == "postgres":  # a shared database: start from an empty tenant
         with repo.engine.begin() as conn:
             conn.execute(delete(loads).where(loads.c.tenant_id == TENANT))
+            conn.execute(delete(carriers).where(carriers.c.tenant_id == TENANT))
     yield repo
 
 
@@ -141,3 +152,21 @@ async def test_tenants_are_isolated(repository: LoadRepository, tmp_path: Path) 
     stored = await repository.upsert(_load())
     with pytest.raises(ValueError, match="tenant"):
         await repository.upsert(stored.model_copy(update={"tenant_id": "someone-else"}))
+
+
+async def test_carriers_are_kept_where_the_backend_can(repository: LoadRepository) -> None:
+    if Capability.CARRIERS not in repository.capabilities:
+        pytest.skip(f"{repository.provider} does not keep carriers (vetting is not reused)")
+    assert isinstance(repository, CarrierRepository)
+    report = VettingReport(mc_number="123456", verdict=VettingVerdict.PASS, provider="mock")
+    carrier = Carrier(tenant_id=TENANT, name="Swift Haul LLC", mc_number="123456",
+                      dot_number="7654321", last_vetting=report)  # fmt: skip
+    await repository.upsert_carrier(carrier)
+    assert await repository.find_carrier(mc_number="123456") == carrier
+    assert await repository.find_carrier(dot_number="7654321") == carrier
+    assert await repository.find_carrier(mc_number="999999", dot_number="7654321") == carrier
+    assert await repository.find_carrier(mc_number="999999") is None
+    assert await repository.find_carrier() is None
+    renamed = carrier.model_copy(update={"name": "Swift Haul Inc", "email": "ops@swift.example"})
+    await repository.upsert_carrier(renamed)
+    assert await repository.find_carrier(mc_number="123456") == renamed

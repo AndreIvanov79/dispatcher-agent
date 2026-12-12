@@ -3,6 +3,7 @@
 from dispatch.domain.models import (
     Accessorial,
     Address,
+    BookedCarrier,
     Carrier,
     Direction,
     DocumentRef,
@@ -35,6 +36,7 @@ from dispatch.domain.status import InvalidTransitionError, LoadStatus, can_trans
 __all__ = [
     "Accessorial",
     "Address",
+    "BookedCarrier",
     "Carrier",
     "Direction",
     "DocumentRef",

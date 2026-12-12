@@ -250,6 +250,7 @@ async def test_runtimes_can_be_mixed_per_agent() -> None:
             "offer_intake": "anthropic",
             "shipper_desk": "anthropic",
             "loadboard": "anthropic",
+            "negotiation": "anthropic",
         }
         first = await flow.start("mixed", tender_email())
         outcome = await approve_all(flow, first)  # on the load's thread from here

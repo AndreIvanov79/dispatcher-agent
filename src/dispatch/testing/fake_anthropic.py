@@ -42,6 +42,8 @@ def agent_for(body: dict[str, Any]) -> str:
         return "shipper_desk"
     if "post_load" in names:
         return "loadboard"
+    if "book_carrier" in names:
+        return "negotiation"
     return "unknown"
 
 

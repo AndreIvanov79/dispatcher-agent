@@ -32,6 +32,7 @@ class Capability(StrEnum):
     # storage
     LOADS_READ = "loads.read"
     LOADS_WRITE = "loads.write"
+    CARRIERS = "storage.carriers"  # carriers we dealt with and how they were vetted
     # mail
     MAIL_READ = "mail.read"
     MAIL_SEND = "mail.send"

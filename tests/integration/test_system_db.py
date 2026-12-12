@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from dispatch.infra.mail_links import MailLink
 from dispatch.infra.system_db import SystemDB
 
 POSTGRES_URL = os.environ.get("DISPATCH_TEST_POSTGRES_URL")
@@ -167,11 +168,12 @@ def test_mail_about_a_load_finds_its_answers(db: SystemDB, tenant: str) -> None:
     db.link_mail(tenant, "<counter-1@acme>", "ld_1", "counter_offer")
     db.link_mail(tenant, "<ratecon-2@acme>", "ld_2", "rate_confirmation")
     db.link_mail(tenant, "<counter-1@acme>", "ld_9", "counter_offer")  # the first link stays
-    assert db.load_for_mail(tenant, ["<counter-1@acme>"]) == "ld_1"
+    assert db.link_of(tenant, ["<counter-1@acme>"]) == MailLink("ld_1", "counter_offer")
     # a thread: the latest of our messages in it decides
     assert (
-        db.load_for_mail(tenant, ["<counter-1@acme>", "<x@carrier>", "<ratecon-2@acme>"]) == "ld_2"
+        db.link_of(tenant, ["<counter-1@acme>", "<x@carrier>", "<ratecon-2@acme>"]).load_id
+        == "ld_2"  # type: ignore[union-attr]
     )
-    assert db.load_for_mail(tenant, ["<x@carrier>"]) is None
-    assert db.load_for_mail(tenant, []) is None
-    assert db.load_for_mail("another-tenant", ["<counter-1@acme>"]) is None
+    assert db.link_of(tenant, ["<x@carrier>"]) is None
+    assert db.link_of(tenant, []) is None
+    assert db.link_of("another-tenant", ["<counter-1@acme>"]) is None

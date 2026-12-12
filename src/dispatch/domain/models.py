@@ -169,6 +169,7 @@ class Load(_Model):
     source: SourceRef | None = None
     postings: list[LoadPosting] = Field(default_factory=list)
     offers: list[Offer] = Field(default_factory=list)
+    carrier: BookedCarrier | None = None  # set when a carrier is booked
     documents: list[DocumentRef] = Field(default_factory=list)
     low_confidence_fields: list[str] = Field(default_factory=list)
     notes: str | None = None
@@ -271,6 +272,9 @@ class Offer(_Model):
     notes: str | None = None  # the carrier's conditions, in a few words
     expires_at: AwareDatetime | None = None
     received_at: AwareDatetime = Field(default_factory=utcnow)
+    vetting: VettingReport | None = None  # the carrier, checked when the offer came in
+    countered: Decimal | None = None  # what we answered with, if we did
+    countered_at: AwareDatetime | None = None
 
     def carrier(self) -> str:
         ids = [f"MC {self.mc_number}" if self.mc_number else "",
@@ -281,5 +285,25 @@ class Offer(_Model):
         return known or self.party_name
 
 
-# Load references LoadPosting and Offer, which are declared after it.
+# Load references LoadPosting, Offer and BookedCarrier, which are declared after it.
+class BookedCarrier(_Model):
+    """Who hauls the load and for what: a snapshot of the offer taken."""
+
+    offer_id: str
+    name: str
+    mc_number: str | None = None
+    dot_number: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    rate: Decimal
+    vetting: VettingReport | None = None
+    booked_at: AwareDatetime = Field(default_factory=utcnow)
+
+    def label(self) -> str:
+        ids = [f"MC {self.mc_number}" if self.mc_number else "",
+               f"DOT {self.dot_number}" if self.dot_number else ""]  # fmt: skip
+        known = ", ".join(i for i in ids if i)
+        return f"{self.name} ({known})" if known and self.name not in known else self.name
+
+
 Load.model_rebuild()

@@ -62,6 +62,8 @@ providers:
 #   accept_tender, decline_tender: price_decision (accept | decline | review), margin_pct
 #   post_load, update_posting: rate_to_target, rate_to_max_buy (the offered rate ÷ the
 #              price check's target or max buy; 1.0 = equal)
+#   counter_offer, book_carrier: vetting_verdict (pass | warn | fail | unvetted),
+#              offer_amount, rate_to_target, rate_to_max_buy (of the counter, else the offer)
 policies:
   default_external: approve   # anything that leaves the system needs a dispatcher at first
   default_internal: auto
@@ -84,6 +86,14 @@ policies:
       deny_if:
         - {arg: rate, op: gt, value: 10000}
     remove_postings: {mode: auto}   # taking a load off the boards is always safe
+    counter_offer:              # emails the carrier our rate
+      mode: approve
+      deny_if:
+        - {arg: rate_to_max_buy, op: gt, value: 1}   # never counter above the max buy
+    book_carrier:               # books the load, emails the rate confirmation
+      mode: approve
+      deny_if:
+        - {arg: vetting_verdict, op: ne, value: pass}   # only carriers that passed vetting
     send_message: {mode: approve}
 
 # Price check of every brokered tender (no model; see src/dispatch/domain/pricing.py).
@@ -200,4 +210,5 @@ anthropic:
     extraction: {effort: medium}
     offer_intake: {effort: low}   # a carrier's price, when the template cannot read it
     shipper_desk: {effort: high}
+    negotiation: {effort: high}   # counters and bookings
     loadboard: {effort: medium}

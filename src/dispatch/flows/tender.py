@@ -2,6 +2,7 @@
 
     email → extract → (brokered tender?) → the load's own run (lifecycle_graph):
     price → shipper_desk agent → (accepted?) → loadboard agent → wait for offers
+    → vet → negotiation agent → (booked?) → wait for the signed rate con → dispatched
 
 Deterministic steps live here. `tender_graph` wires them into one LangGraph graph;
 the agent runtimes differ only in how an agent talks to its model.
@@ -53,6 +54,11 @@ SHIPPER_DESK = AgentSpec(
 )
 LOADBOARD = AgentSpec(
     "loadboard", "loadboard", ("get_load", "get_price", "post_load", "update_posting")
+)
+NEGOTIATION = AgentSpec(
+    "negotiation",
+    "negotiation",
+    ("get_load", "get_price", "list_offers", "counter_offer", "book_carrier"),
 )
 EXTRACTION_MAX_MODEL_CALLS = 3
 
@@ -174,3 +180,19 @@ def desk_task(load_id: str) -> str:
 
 def post_task(load_id: str) -> str:
     return f"Post load {load_id} to the load boards."
+
+
+def negotiation_task(load_id: str) -> str:
+    return (f"A carrier's offer came in on load {load_id}. Book a carrier, counter an offer, "
+            "or wait for more offers.")  # fmt: skip
+
+
+async def mark_dispatched(ctx: TenderContext, load_id: str) -> bool:
+    """A booked load whose carrier signed (or a dispatcher said so) is dispatched.
+    Returns whether it changed now."""
+    repo = ctx.providers.storage
+    load = await repo.get(load_id)
+    if load.status is not LoadStatus.BOOKED:
+        return False
+    await repo.upsert(transition(load, LoadStatus.DISPATCHED), expected_version=load.version)
+    return True

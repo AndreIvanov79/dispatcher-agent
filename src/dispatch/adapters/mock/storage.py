@@ -16,7 +16,7 @@ class InMemoryLoadRepository(CallRecorder):
 
     provider: ClassVar[str] = "memory"
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
-        {Capability.LOADS_READ, Capability.LOADS_WRITE}
+        {Capability.LOADS_READ, Capability.LOADS_WRITE, Capability.CARRIERS}
     )
 
     def __init__(self, *, tenant_id: str | None = None, **options: Any) -> None:
@@ -67,3 +67,20 @@ class InMemoryLoadRepository(CallRecorder):
             result.append(load.model_copy(deep=True))
         result.sort(key=lambda ld: ld.created_at)
         return result[: query.limit]
+
+    # --- carriers ----------------------------------------------------------------------
+
+    async def upsert_carrier(self, carrier: Carrier) -> Carrier:
+        self._record("upsert_carrier", carrier_id=carrier.id)
+        self._carriers[carrier.id] = carrier.model_copy(deep=True)
+        return carrier.model_copy(deep=True)
+
+    async def find_carrier(
+        self, *, mc_number: str | None = None, dot_number: str | None = None
+    ) -> Carrier | None:
+        self._record("find_carrier", mc_number=mc_number, dot_number=dot_number)
+        mine = [c for c in self._carriers.values() if self.tenant_id in (None, c.tenant_id)]
+        for field, number in (("mc_number", mc_number), ("dot_number", dot_number)):
+            if number and (found := next((c for c in mine if getattr(c, field) == number), None)):
+                return found.model_copy(deep=True)
+        return None
