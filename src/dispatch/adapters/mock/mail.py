@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, ClassVar
 
@@ -22,6 +23,8 @@ class MockMailbox(CallRecorder):
         self.processed: set[str] = set()
         self.labels: dict[str, set[str]] = {}  # message_id → labels (for `label=`)
         self.outbox: list[OutgoingMail] = []
+        self.replaces_message_ids = False  # like Gmail: sent mail gets a Message-ID of its own
+        self.sent_ids: list[str] = []  # the Message-IDs the outbox went out with
 
     @staticmethod
     def ref(message: MailMessage) -> str:
@@ -36,10 +39,22 @@ class MockMailbox(CallRecorder):
         ]
 
     async def list_unprocessed(
-        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+        self,
+        limit: int = 50,
+        *,
+        since: datetime | None = None,
+        label: str | None = None,
+        answers_to: Sequence[str] = (),
     ) -> list[MailMessage]:
         self._record("list_unprocessed", limit=limit, since=since, label=label)
-        found = [m for m in self._visible(since, label) if m.message_id not in self.processed]
+        ours = set(answers_to) if label else set()
+        shown, recent = self._visible(since, label), self._visible(since, None)
+
+        def answer(m: MailMessage) -> bool:
+            return bool(ours & {*m.references, m.in_reply_to}) and m in recent
+
+        found = [m for m in self.inbox
+                 if m.message_id not in self.processed and (m in shown or answer(m))]  # fmt: skip
         return found[:limit]
 
     async def list_refs(
@@ -59,4 +74,7 @@ class MockMailbox(CallRecorder):
     async def send(self, mail: OutgoingMail) -> str:
         self._record("send", to=mail.to, subject=mail.subject)
         self.outbox.append(mail)
-        return mail.message_id or f"<mock-{len(self.outbox)}@mock.local>"
+        own = f"<mock-{len(self.outbox)}@mock.local>"
+        sent = own if self.replaces_message_ids else (mail.message_id or own)
+        self.sent_ids.append(sent)
+        return sent

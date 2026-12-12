@@ -634,10 +634,11 @@ def carrier_writes(
     *,
     in_reply_to: str | None = None,
     attachments: list[Attachment] | None = None,
+    subject: str = "Re: Load 30100001",
 ) -> None:
     world.mailbox.inbox.append(MailMessage(
         message_id=message_id, sender=CARRIER, sender_name="Joe Carrier",
-        subject="Re: Load 30100001", body_text=body, received_at=datetime.now(UTC),
+        subject=subject, body_text=body, received_at=datetime.now(UTC),
         in_reply_to=in_reply_to, references=[in_reply_to] if in_reply_to else [],
         attachments=attachments or [],
     ))  # fmt: skip
@@ -975,3 +976,70 @@ async def test_agent_moves_are_judged_by_the_rules(
         )
         (alert,) = alerts
         assert "the negotiation agent asked for counter_offer offer of_" in alert
+
+
+async def test_answers_find_the_load_when_the_mailbox_replaced_our_message_id(
+    world: World,
+) -> None:
+    """Gmail sends our mail with a Message-ID of its own: answers point at that one."""
+    mail = world.worker.flow.providers.first(Port.MAIL, Capability.MAIL_SEND)
+    assert isinstance(mail, MockMailbox)
+    mail.replaces_message_ids = True
+    load = await open_for_offers(world)
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+    await world.worker.poll_mail_once()
+    await world.worker.events_pass()
+    approve_last_card(world)
+    await world.worker.poll_telegram_once()
+    (counter,) = sent_mail(world)
+    replaced = mail.sent_ids[mail.outbox.index(counter)]
+    assert replaced != counter.message_id
+
+    # no load number anywhere: only the thread says which load it is about
+    carrier_writes(world, "<offer-2@carrier.example>", "OK, $805 works. MC 123456",
+                   in_reply_to=replaced, subject="Re: our counter offer")  # fmt: skip
+    await world.worker.poll_mail_once()
+    record = world.db.get_message("test", "<offer-2@carrier.example>")
+    assert record is not None and record.load_id == load.id
+    assert await world.worker.events_pass() == 1
+    approve_last_card(world)
+    await world.worker.poll_telegram_once()
+    rate_con = sent_mail(world)[-1]
+    replaced = mail.sent_ids[mail.outbox.index(rate_con)]
+
+    signed = Attachment(filename="signed.pdf", mime_type="application/pdf", content=b"%PDF-1.7 x")
+    carrier_writes(world, "<signed@carrier.example>", "Signed.", in_reply_to=replaced,
+                   attachments=[signed], subject="Re: rate confirmation")  # fmt: skip
+    await world.worker.poll_mail_once()
+    assert await world.worker.events_pass() == 1
+    stored = await world.worker.flow.providers.storage.get(load.id)
+    assert stored.status is LoadStatus.DISPATCHED
+
+
+async def test_with_a_label_answers_to_our_mail_are_read_without_it(world: World) -> None:
+    """Gmail labels a whole conversation or nothing: a carrier's answer comes unlabelled."""
+    mail = world.worker.flow.providers.first(Port.MAIL, Capability.MAIL_SEND)
+    assert isinstance(mail, MockMailbox)
+    mail.replaces_message_ids = True  # like Gmail
+    load = await open_for_offers(world)
+    world.worker.inbox = InboxSettings(label="dispatch")
+    carrier_writes(world, "<offer-1@carrier.example>", "We can do it for $1,900. MC 123456")
+    world.mailbox.labels["<offer-1@carrier.example>"] = {"dispatch"}
+    carrier_writes(world, "<other@carrier.example>", "$500 for anything", subject="Hello")
+    assert await world.worker.poll_mail_once() == 1
+    await world.worker.events_pass()
+    approve_last_card(world)
+    await world.worker.poll_telegram_once()
+    (counter,) = sent_mail(world)
+    replaced = mail.sent_ids[mail.outbox.index(counter)]
+    assert world.db.recent_sent_mail("test")[0] == replaced  # the id it went out with
+
+    carrier_writes(world, "<offer-2@carrier.example>", "OK, $805 works. MC 123456",
+                   in_reply_to=replaced)  # fmt: skip
+    assert await world.worker.poll_mail_once() == 1
+    record = world.db.get_message("test", "<offer-2@carrier.example>")
+    assert record is not None and record.load_id == load.id
+    assert world.db.get_message("test", "<other@carrier.example>") is None  # not ours to read
+    assert await world.worker.events_pass() == 1
+    card = approve_last_card(world)
+    assert "Book Mock Carrier 3456 LLC (MC 123456) on load 30100001 for $805.00?" in card["text"]

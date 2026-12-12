@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, overload
 
@@ -54,6 +55,7 @@ log = logging.getLogger(__name__)
 API = "https://gmail.googleapis.com/gmail/v1/users/"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+MAX_ANSWERED = 40  # sent messages whose answers are looked for, newest first
 
 
 def _rate_limited(response: httpx.Response) -> bool:
@@ -124,12 +126,19 @@ class GmailMailbox:
         return " ".join(p for p in parts if p)
 
     async def list_unprocessed(
-        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+        self,
+        limit: int = 50,
+        *,
+        since: datetime | None = None,
+        label: str | None = None,
+        answers_to: Sequence[str] = (),
     ) -> list[MailMessage]:
         processed = await self.label_id(create=False)  # listing changes nothing in the mailbox
         q = f"{self.search(since=since, label=label)} -label:{label_query(self.processed_label)}"
         listed = await self._json("GET", "/messages", params={"q": q, "maxResults": limit})
         ids = [m["id"] for m in listed.get("messages", [])]
+        if label and answers_to:
+            ids += [i for i in await self._answers(answers_to, since, label) if i not in ids]
         gate = asyncio.Semaphore(self.concurrency)
 
         async def fetch(gmail_id: str) -> MailMessage | None:
@@ -139,6 +148,26 @@ class GmailMailbox:
         fetched = await asyncio.gather(*(fetch(i) for i in ids))
         messages = [m for m in fetched if m is not None]
         return sorted(messages, key=lambda m: m.received_at)
+
+    async def _answers(
+        self, message_ids: Sequence[str], since: datetime | None, label: str
+    ) -> list[str]:
+        """Unprocessed mail outside the label in the conversations of these messages of
+        ours (found by Message-ID; Gmail search takes `OR`, not braces, for them)."""
+        wanted = [m.strip().strip("<>") for m in message_ids[:MAX_ANSWERED]]
+        terms = " OR ".join(f"rfc822msgid:{m}" for m in wanted if m and not set(m) & set(' "'))
+        if not terms:
+            return []
+        found = await self._json("GET", "/messages", params={"q": terms, "maxResults": 100})
+        sent = found.get("messages", [])
+        threads, ours = {m["threadId"] for m in sent}, {m["id"] for m in sent}
+        if not threads:
+            return []
+        q = (f"{self.search(since=since, label=None)} -label:{label_query(label)} "
+             f"-label:{label_query(self.processed_label)}")  # fmt: skip
+        listed = await self._json("GET", "/messages", params={"q": q, "maxResults": 100})
+        return [m["id"] for m in listed.get("messages", [])
+                if m.get("threadId") in threads and m["id"] not in ours]  # fmt: skip
 
     async def list_refs(
         self, *, since: datetime, label: str | None = None, limit: int = 2000
@@ -176,7 +205,24 @@ class GmailMailbox:
         if mail.thread_id:
             body["threadId"] = mail.thread_id
         sent = await self._json("POST", "/messages/send", json=body)
-        return str(sent["id"])
+        return await self._sent_message_id(str(sent["id"]), str(msg["Message-ID"]))
+
+    async def _sent_message_id(self, gmail_id: str, given: str) -> str:
+        """Gmail gives mail sent through the API a Message-ID of its own; answers point
+        at that one. The mail is out by now: if it cannot be read, the given id is kept."""
+        try:
+            data = await self._json(
+                "GET",
+                f"/messages/{gmail_id}",
+                params={"format": "metadata", "metadataHeaders": "Message-ID"},
+            )
+        except Exception:
+            log.warning("Gmail message %s: cannot read its Message-ID", gmail_id, exc_info=True)
+            return given
+        headers = data.get("payload", {}).get("headers", [])
+        found = (str(h.get("value", "")).strip() for h in headers
+                 if str(h.get("name", "")).lower() == "message-id")  # fmt: skip
+        return next((value for value in found if value), given)
 
     # --- helpers ---------------------------------------------------------------------
 

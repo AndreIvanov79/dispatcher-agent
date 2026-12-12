@@ -20,7 +20,7 @@ from dispatch.ports.base import (
     Port,
     ProviderUnavailableError,
 )
-from dispatch.ports.mail import OutgoingMail
+from dispatch.ports.mail import MailMessage, OutgoingMail
 from dispatch.registry import create_adapter
 from tests.mail_fakes import FakeGmail, FakeImapServer, internaldate, make_raw
 
@@ -188,11 +188,21 @@ async def test_gmail_sends_replies_in_the_thread(fake: FakeGmail, env_file: Path
             thread_id="thr-g-new",
         )
     )
-    assert sent_id == "sent-1"
+    assert sent_id == "<CAsent1@mail.gmail.com>"  # Gmail's, not ours: answers point at it
     body = fake.sent[0]
     assert body["threadId"] == "thr-g-new"
     msg = message_from_bytes(base64.urlsafe_b64decode(body["raw"]))
     assert (msg["From"], msg["In-Reply-To"]) == ("dispatch@acme.example", "<new@x>")
+
+
+async def test_gmail_send_keeps_the_given_id_when_its_own_cannot_be_read(
+    fake: FakeGmail, env_file: Path
+) -> None:
+    box = gmail(fake, env_file)
+    fake.sent_lookup_fails = True
+    mail = OutgoingMail(to=["c@x"], subject="s", body_text="b", message_id="<ours@acme.example>")
+    assert await box.send(mail) == "<ours@acme.example>"  # sent, not an error
+    assert len(fake.sent) == 1
 
 
 # --- IMAP ----------------------------------------------------------------------------
@@ -329,6 +339,35 @@ async def test_gmail_reads_the_whole_inbox_or_one_label(fake: FakeGmail, env_fil
     ]
     custom = gmail(fake, env_file, query="in:inbox -category:promotions")
     assert custom.search(since=SINCE, label=None) == f"in:inbox -category:promotions {after}"
+
+
+async def test_gmail_with_a_label_reads_answers_to_our_mail_without_it(
+    fake: FakeGmail, env_file: Path
+) -> None:
+    fake.labels["Label_dt"] = "dispatch-test"
+    fake.add("offer", make_raw("Load 1", message_id="<offer@carrier.example>"),
+             labels={"Label_dt"})  # fmt: skip
+    fake.add("ours", make_raw("Our counter", message_id="<CAours@mail.gmail.com>"),
+             thread="thr-counter", labels={"SENT"})  # fmt: skip
+    fake.add("answer", make_raw("Re: Our counter", message_id="<answer@carrier.example>"),
+             thread="thr-counter")  # fmt: skip
+    fake.add("private", make_raw("Hi", message_id="<private@friend.example>"))
+    box = gmail(fake, env_file)
+
+    def read(found: list[MailMessage]) -> set[str]:
+        return {m.message_id for m in found}
+
+    labelled = await box.list_unprocessed(since=SINCE, label="dispatch-test")
+    assert read(labelled) == {"<offer@carrier.example>"}
+    ours = ["<counter.of_1.80500@acme.example>", "<CAours@mail.gmail.com>"]
+    found = await box.list_unprocessed(since=SINCE, label="dispatch-test", answers_to=ours)
+    assert read(found) == {"<offer@carrier.example>", "<answer@carrier.example>"}  # not ours
+    assert fake.queries[-2] == (
+        "rfc822msgid:counter.of_1.80500@acme.example OR rfc822msgid:CAours@mail.gmail.com"
+    )
+    before = len(fake.queries)
+    await box.list_unprocessed(since=SINCE, answers_to=ours)  # the whole inbox: one search
+    assert len(fake.queries) == before + 1
 
 
 async def test_gmail_lists_every_id_page_by_page_and_fetches_one(

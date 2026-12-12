@@ -29,7 +29,7 @@ import re
 import smtplib
 import ssl
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
@@ -112,7 +112,12 @@ class ImapMailbox:
     # --- port ------------------------------------------------------------------------
 
     async def list_unprocessed(
-        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+        self,
+        limit: int = 50,
+        *,
+        since: datetime | None = None,
+        label: str | None = None,
+        answers_to: Sequence[str] = (),  # not looked for: IMAP reads the folder only
     ) -> list[MailMessage]:
         return await asyncio.to_thread(self._list, limit, since, label)
 

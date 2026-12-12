@@ -215,8 +215,11 @@ class Worker:
     async def poll_mail_once(self) -> int:
         """Process every new email; returns how many were processed."""
         since = await mail_since(self.inbox, self.db, self.tenant)
+        label = self.inbox.label
+        # with a label, answers to our mail are read too: nobody labels them
+        ours = await asyncio.to_thread(self.db.recent_sent_mail, self.tenant) if label else []
         messages = await self.mailbox.list_unprocessed(
-            limit=self.batch, since=since, label=self.inbox.label
+            limit=self.batch, since=since, label=label, answers_to=ours
         )
         for msg in messages:
             await self.handle_email(msg)

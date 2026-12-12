@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -58,9 +59,17 @@ class MailProvider(Provider, Protocol):
     window)."""
 
     async def list_unprocessed(
-        self, limit: int = 50, *, since: datetime | None = None, label: str | None = None
+        self,
+        limit: int = 50,
+        *,
+        since: datetime | None = None,
+        label: str | None = None,
+        answers_to: Sequence[str] = (),
     ) -> list[MailMessage]:
-        """Messages not yet marked processed, oldest first. Listing marks nothing."""
+        """Messages not yet marked processed, oldest first. Listing marks nothing.
+        With a label, answers to `answers_to` (Message-IDs of mail we sent) are read
+        too: they come without the label, and Gmail cannot label a single answer.
+        (IMAP reads the folder only.)"""
         ...
 
     async def list_refs(
@@ -79,5 +88,6 @@ class MailProvider(Provider, Protocol):
         ...
 
     async def send(self, mail: OutgoingMail) -> str:
-        """Send and return the provider message id."""
+        """Send; return the RFC Message-ID the mail went out with. It may not be
+        `mail.message_id`: Gmail replaces it with its own, and answers point at that one."""
         ...

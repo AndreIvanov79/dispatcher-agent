@@ -8,6 +8,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from email import message_from_bytes
 from email.message import EmailMessage
 from typing import Any
 
@@ -73,12 +74,23 @@ class FakeGmail:
         self.fail_body: dict[str, Any] = {"message": "injected"}
         self.search_ignores_label = False  # a search that fails to exclude processed mail
         self.sent: list[dict[str, Any]] = []
+        self.sent_lookup_fails = False  # reading a sent message's Message-ID fails
         self.queries: list[str] = []
         self.page_size: int | None = None  # results per page of messages.list
         self.gets = 0
 
-    def add(self, gmail_id: str, raw: bytes, *, internal_ms: int = 1_765_101_600_000) -> None:
-        self.messages[gmail_id] = GmailMessage(raw, f"thr-{gmail_id}", internal_ms)
+    def add(
+        self,
+        gmail_id: str,
+        raw: bytes,
+        *,
+        internal_ms: int = 1_765_101_600_000,
+        thread: str | None = None,
+        labels: set[str] | None = None,
+    ) -> None:
+        message = GmailMessage(raw, thread or f"thr-{gmail_id}", internal_ms)
+        message.labels |= labels or set()
+        self.messages[gmail_id] = message
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -113,10 +125,15 @@ class FakeGmail:
             q = request.url.params["q"]
             self.queries.append(q)
             excluded = {i for i, n in self.labels.items() if f"-label:{_q(n)}" in q}
+            required = {i for i, n in self.labels.items()
+                        if re.search(rf"(?<!-)label:{re.escape(_q(n))}(\s|$)", q)}  # fmt: skip
+            wanted = set(re.findall(r"rfc822msgid:(\S+)", q))  # joined by OR
             ids = [
                 {"id": i, "threadId": m.thread_id}
                 for i, m in sorted(self.messages.items(), key=lambda kv: -kv[1].internal_ms)
-                if self.search_ignores_label or not (m.labels & excluded)
+                if (self.search_ignores_label or not (m.labels & excluded))
+                and required <= m.labels
+                and (not wanted or _rfc822_id(m.raw) in wanted)
             ]
             start = int(request.url.params.get("pageToken", 0))
             size = min(int(request.url.params["maxResults"]), self.page_size or 500)
@@ -128,6 +145,13 @@ class FakeGmail:
             body = json.loads(request.content)
             self.sent.append(body)
             return httpx.Response(200, json={"id": f"sent-{len(self.sent)}"})
+        if m := re.fullmatch(r"/messages/sent-(\d+)", path):  # Gmail's own Message-ID
+            assert request.url.params["format"] == "metadata"
+            if self.sent_lookup_fails:
+                return httpx.Response(503, json={"error": {"message": "backend error"}})
+            header = {"name": "Message-Id", "value": f"<CAsent{m.group(1)}@mail.gmail.com>"}
+            return httpx.Response(200, json={"id": f"sent-{m.group(1)}",
+                                              "payload": {"headers": [header]}})  # fmt: skip
         if m := re.fullmatch(r"/messages/([^/]+)(/modify)?", path):
             msg = self.messages.get(m.group(1))
             if msg is None:
@@ -147,6 +171,10 @@ class FakeGmail:
                 },
             )
         return httpx.Response(500, json={"error": {"message": f"unrouted {method} {path}"}})
+
+
+def _rfc822_id(raw: bytes) -> str:
+    return str(message_from_bytes(raw)["Message-ID"] or "").strip().strip("<>")
 
 
 def _q(name: str) -> str:

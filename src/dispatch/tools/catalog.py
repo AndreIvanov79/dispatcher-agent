@@ -33,7 +33,7 @@ from dispatch.ports.base import Capability, ConflictError, NotFoundError
 from dispatch.ports.base import Port as P
 from dispatch.ports.documents import DocumentRenderer
 from dispatch.ports.loadboard import PostingRequest, SearchCriteria
-from dispatch.ports.mail import Attachment, OutgoingMail
+from dispatch.ports.mail import Attachment, MailProvider, OutgoingMail
 from dispatch.ports.messaging import Recipient
 from dispatch.ports.rates import lane_for_load
 from dispatch.postings import board_name, change_rate, live, take_down
@@ -83,6 +83,16 @@ class ToolEnv:
         if self.mail_links is not None:
             links, tenant = self.mail_links, self.config.tenant_id
             await asyncio.to_thread(links.link_mail, tenant, message_id, load_id, purpose)
+
+    async def send_linked(
+        self, mail_send: MailProvider, mail: OutgoingMail, load_id: str, purpose: str
+    ) -> str:
+        """Send mail about a load; answers find the load by our Message-ID (linked
+        before sending) and by the one it went out with, if the mailbox replaced it."""
+        used = await mail_send.send(mail)
+        if used and used != mail.message_id:
+            await self.link_mail(used, load_id, purpose)
+        return used
 
 
 @dataclass(frozen=True)
@@ -444,7 +454,9 @@ def _make_counter_offer(env: ToolEnv) -> ToolFn:
         await env.link_mail(message_id, load_id, f"counter_offer:{offer.id}")
 
         async def send() -> str:
-            return f"emailed to {offer.contact_email} ({await mail_send.send(mail)})"
+            purpose = f"counter_offer:{offer.id}"
+            sent = await env.send_linked(mail_send, mail, load_id, purpose)
+            return f"emailed to {offer.contact_email} ({sent})"
 
         sent = await env.outbox.once(
             env.outbox.key(load_id, f"counter:{offer.id}:{rate}"),
@@ -538,7 +550,9 @@ def _make_book_carrier(env: ToolEnv) -> ToolFn:
             await env.link_mail(message_id, load.id, f"rate_confirmation:{offer.id}")
 
             async def send() -> str:
-                return f"emailed to {carrier.email} ({await mail_send.send(mail)})"
+                purpose = f"rate_confirmation:{offer.id}"
+                sent = await env.send_linked(mail_send, mail, load.id, purpose)
+                return f"emailed to {carrier.email} ({sent})"
 
             sent = await env.outbox.once(
                 env.outbox.key(load.id, f"rate_con:{offer.id}"),

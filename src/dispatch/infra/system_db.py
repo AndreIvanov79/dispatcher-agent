@@ -508,6 +508,25 @@ class SystemDB:
         with write_transaction(self.engine) as conn:
             conn.execute(stmt)
 
+    def recent_sent_mail(self, tenant_id: str, limit: int = 40) -> list[str]:
+        """Message-IDs of the latest mail we sent about loads, newest first; per mail
+        the one linked last: the id it went out with, if the mailbox replaced ours."""
+        links = mail_links.c
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(links.message_id, links.load_id, links.purpose)
+                .where(links.tenant_id == tenant_id)
+                .order_by(links.created_at.desc())
+                .limit(limit * 2)
+            ).all()
+        seen: set[tuple[str, str]] = set()
+        latest = []
+        for row in rows:
+            if (row.load_id, row.purpose) not in seen:
+                seen.add((row.load_id, row.purpose))
+                latest.append(row.message_id)
+        return latest[:limit]
+
     def link_of(self, tenant_id: str, message_ids: list[str]) -> MailLink | None:
         """What an answer belongs to: the latest of its thread's Message-IDs we sent."""
         if not message_ids:
