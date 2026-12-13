@@ -1,0 +1,93 @@
+"""Where the fleet comes from (DISPATCH_FLEET_SOURCE in .env).
+
+`config`: carriers and trucks from the tenant YAML, which holds no people; client
+names (CARRIERS) and drivers (DRIVERS) from .env. Ids are derived from MC and unit
+numbers, so they stay the same across restarts.
+`storage`: the main database keeps the fleet (dispatchers edit it there).
+"""
+
+from __future__ import annotations
+
+import re
+
+from dispatch.config import TenantConfig
+from dispatch.domain import Address, Carrier, Driver, Truck
+from dispatch.geo.places import split_city_state
+from dispatch.ports.fleet import Fleet, FleetSource
+from dispatch.ports.storage import LoadRepository
+
+
+def _slug(unit: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", unit.casefold()).strip("-") or "x"
+
+
+def truck_id(unit: str) -> str:
+    return f"tr_{_slug(unit)}"
+
+
+def _address(place: str | None) -> Address | None:
+    found = split_city_state(place) if place else None
+    return Address(city=found[0], state=found[1]) if found else None
+
+
+class ConfigFleet:
+    """The fleet of the tenant config, with people from .env."""
+
+    def __init__(self, config: TenantConfig) -> None:
+        settings, tenant = config.fleet, config.tenant_id
+        carriers = [
+            Carrier(
+                id=f"cr_mc{c.mc}",
+                tenant_id=tenant,
+                mc_number=c.mc,
+                dot_number=c.dot,
+                name=settings.carrier_names.get(c.mc) or f"MC {c.mc}",
+            )
+            for c in settings.carriers
+        ]
+        drivers_by_unit = {d.unit.casefold(): d for d in settings.drivers}
+        trucks, drivers = [], []
+        for t in settings.trucks:
+            person = drivers_by_unit.get(t.unit.casefold())
+            driver = None
+            if person is not None:
+                driver = Driver(
+                    id=f"dr_{_slug(t.unit)}",
+                    tenant_id=tenant,
+                    name=person.name,
+                    telegram_chat_id=str(person.telegram_id) if person.telegram_id else None,
+                    eld_driver_id=t.eld_driver_id,
+                )
+                drivers.append(driver)
+            trucks.append(
+                Truck(
+                    id=truck_id(t.unit),
+                    tenant_id=tenant,
+                    unit_number=t.unit,
+                    equipment=t.equipment,
+                    equipment_length_ft=t.length_ft,
+                    home_base=_address(t.home),
+                    eld_vehicle_id=t.eld_vehicle_id,
+                    carrier_id=f"cr_mc{t.carrier_mc}",
+                    driver_id=driver.id if driver else None,
+                    max_deadhead_miles=t.max_deadhead_miles,
+                    min_rpm=t.min_rpm,
+                    avoid_states=[s.upper() for s in t.avoid_states],
+                )
+            )
+        self._fleet = Fleet(carriers=carriers, trucks=trucks, drivers=drivers)
+
+    async def fleet(self) -> Fleet:
+        return self._fleet
+
+
+def fleet_source(config: TenantConfig, storage: LoadRepository) -> FleetSource:
+    """The fleet as DISPATCH_FLEET_SOURCE says."""
+    if config.fleet.source == "config":
+        return ConfigFleet(config)
+    if hasattr(storage, "fleet"):
+        return storage  # type: ignore[return-value]
+    raise ValueError(
+        f"DISPATCH_FLEET_SOURCE=storage, but the {type(storage).__name__} storage keeps no "
+        "fleet; use DISPATCH_FLEET_SOURCE=config"
+    )

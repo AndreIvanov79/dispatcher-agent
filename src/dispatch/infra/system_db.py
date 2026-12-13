@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from sqlalchemy import (
     Column,
     Engine,
+    Index,
     Integer,
     MetaData,
     String,
@@ -41,12 +42,13 @@ from sqlalchemy import (
     UniqueConstraint,
     insert,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
-from dispatch.domain.models import utcnow
+from dispatch.domain.models import Availability, AvailabilityStatus, utcnow
 from dispatch.infra.audit import AuditEntry
 from dispatch.infra.idempotency import Claim
 from dispatch.infra.mail_links import MailLink
@@ -137,6 +139,27 @@ events = Table(
     Column("created_at", String, nullable=False),
     Column("handled_at", String),
     UniqueConstraint("tenant_id", "dedupe_key", name="uq_event_dedupe"),
+)
+
+availabilities = Table(  # trucks marked free (`/free`): operational state, both fleet sources
+    "availabilities",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("tenant_id", String, nullable=False),
+    Column("truck_id", String, nullable=False),
+    Column("status", String, nullable=False),  # open | booked | cancelled | expired
+    Column("data", Text, nullable=False),  # the Availability as JSON
+    Column("extra", Text),  # what the truck's run keeps with it (shortlist, bids), JSON
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+)
+Index(  # one open availability per truck
+    "uq_open_availability",
+    availabilities.c.tenant_id,
+    availabilities.c.truck_id,
+    unique=True,
+    sqlite_where=availabilities.c.status == "open",
+    postgresql_where=availabilities.c.status == "open",
 )
 
 approval_cards = Table(
@@ -509,23 +532,29 @@ class SystemDB:
             conn.execute(stmt)
 
     def recent_sent_mail(self, tenant_id: str, limit: int = 40) -> list[str]:
-        """Message-IDs of the latest mail we sent about loads, newest first; per mail
-        the one linked last: the id it went out with, if the mailbox replaced ours."""
+        """Message-IDs of the latest mail we sent, newest first, up to `limit` of each
+        kind: bids to brokers, and the rest (counters, acceptances, rate cons), so a busy
+        day of bids does not push out the answers a booking waits for. Per mail the id
+        linked last: the one it went out with, if the mailbox replaced ours."""
         links = mail_links.c
+        bids = links.purpose.like("bid:%")
+        latest: list[str] = []
         with self.engine.connect() as conn:
-            rows = conn.execute(
-                select(links.message_id, links.load_id, links.purpose)
-                .where(links.tenant_id == tenant_id)
-                .order_by(links.created_at.desc())
-                .limit(limit * 2)
-            ).all()
-        seen: set[tuple[str, str]] = set()
-        latest = []
-        for row in rows:
-            if (row.load_id, row.purpose) not in seen:
-                seen.add((row.load_id, row.purpose))
-                latest.append(row.message_id)
-        return latest[:limit]
+            for kind in (bids, ~bids):
+                rows = conn.execute(
+                    select(links.message_id, links.load_id, links.purpose)
+                    .where((links.tenant_id == tenant_id) & kind)
+                    .order_by(links.created_at.desc())
+                    .limit(limit * 2)
+                ).all()
+                seen: set[tuple[str, str]] = set()
+                found = []
+                for row in rows:
+                    if (row.load_id, row.purpose) not in seen:
+                        seen.add((row.load_id, row.purpose))
+                        found.append(row.message_id)
+                latest += found[:limit]
+        return latest
 
     def link_of(self, tenant_id: str, message_ids: list[str]) -> MailLink | None:
         """What an answer belongs to: the latest of its thread's Message-IDs we sent."""
@@ -540,6 +569,133 @@ class SystemDB:
             ).all()
         found = {row.message_id: MailLink(row.load_id, row.purpose) for row in rows}
         return next((found[m] for m in reversed(message_ids) if m in found), None)
+
+    # --- trucks marked free ------------------------------------------------------------
+
+    def open_availability(self, item: Availability) -> Availability | None:
+        """Mark a truck free; returns the open availability it replaces (cancelled).
+        Marks for one truck take turns (a lock per truck); should one slip past, the
+        unique index refuses it and it tries again, replacing the other."""
+        for attempt in range(3):
+            try:
+                return self._open_availability(item)
+            except IntegrityError:
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
+
+    def _open_availability(self, item: Availability) -> Availability | None:
+        now = utcnow()
+        rows = availabilities.c
+        with write_transaction(self.engine) as conn:
+            if self.engine.dialect.name == "postgresql":  # SQLite: BEGIN IMMEDIATE did it
+                key = f"availability:{item.tenant_id}:{item.truck_id}"
+                conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key})
+            old = conn.execute(
+                select(rows.data).where(
+                    (rows.tenant_id == item.tenant_id)
+                    & (rows.truck_id == item.truck_id)
+                    & (rows.status == "open")
+                )
+            ).first()
+            replaced = None
+            if old is not None:
+                replaced = Availability.model_validate_json(old.data).model_copy(
+                    update={"status": "cancelled", "closed_at": now}
+                )
+                conn.execute(
+                    update(availabilities)
+                    .where(rows.id == replaced.id)
+                    .values(
+                        status="cancelled",
+                        data=replaced.model_dump_json(),
+                        updated_at=now.isoformat(),
+                    )
+                )
+            conn.execute(
+                insert(availabilities).values(
+                    id=item.id,
+                    tenant_id=item.tenant_id,
+                    truck_id=item.truck_id,
+                    status=item.status,
+                    data=item.model_dump_json(),
+                    created_at=now.isoformat(),
+                    updated_at=now.isoformat(),
+                )
+            )
+        return replaced
+
+    def availability(self, tenant_id: str, availability_id: str) -> Availability | None:
+        rows = availabilities.c
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(rows.data).where(
+                    (rows.tenant_id == tenant_id) & (rows.id == availability_id)
+                )
+            ).first()
+        return Availability.model_validate_json(row.data) if row else None
+
+    def open_availabilities(self, tenant_id: str) -> list[Availability]:
+        rows = availabilities.c
+        with self.engine.connect() as conn:
+            found = conn.execute(
+                select(rows.data)
+                .where((rows.tenant_id == tenant_id) & (rows.status == "open"))
+                .order_by(rows.created_at)
+            ).all()
+        return [Availability.model_validate_json(r.data) for r in found]
+
+    def close_availability(
+        self,
+        tenant_id: str,
+        availability_id: str,
+        status: AvailabilityStatus,
+        *,
+        load_id: str | None = None,
+    ) -> Availability | None:
+        """Close an open availability; None if it was not open (closed already)."""
+        rows = availabilities.c
+        now = utcnow()
+        with write_transaction(self.engine) as conn:
+            row = conn.execute(
+                select(rows.data).where(
+                    (rows.tenant_id == tenant_id)
+                    & (rows.id == availability_id)
+                    & (rows.status == "open")
+                )
+            ).first()
+            if row is None:
+                return None
+            closed = Availability.model_validate_json(row.data).model_copy(
+                update={"status": status, "closed_at": now, "load_id": load_id}
+            )
+            conn.execute(
+                update(availabilities)
+                .where((rows.id == availability_id) & (rows.status == "open"))
+                .values(status=status, data=closed.model_dump_json(), updated_at=now.isoformat())
+            )
+        return closed
+
+    def availability_extra(self, tenant_id: str, availability_id: str) -> dict[str, Any]:
+        rows = availabilities.c
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(rows.extra).where(
+                    (rows.tenant_id == tenant_id) & (rows.id == availability_id)
+                )
+            ).first()
+        return json.loads(row.extra) if row and row.extra else {}
+
+    def set_availability_extra(
+        self, tenant_id: str, availability_id: str, extra: dict[str, Any]
+    ) -> None:
+        rows = availabilities.c
+        with write_transaction(self.engine) as conn:
+            conn.execute(
+                update(availabilities)
+                .where((rows.tenant_id == tenant_id) & (rows.id == availability_id))
+                .values(extra=json.dumps(extra, default=str), updated_at=utcnow().isoformat())
+            )
 
     # --- events ------------------------------------------------------------------------
 

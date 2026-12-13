@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 
 from pydantic import Field
 
-from dispatch.domain import Load, LoadStatus, Offer, transition
+from dispatch.domain import Direction, Load, LoadStatus, Offer, transition
 from dispatch.extraction.schema import _Strict
 from dispatch.ports.base import ConflictError
 from dispatch.ports.mail import MailMessage
@@ -191,14 +191,16 @@ async def load_by_ref(
 
 
 async def linkable(storage: LoadRepository, sender: str) -> list[Load]:
-    """Loads a carrier's email may be about: the open ones, and those booked with
-    this very sender (the signed rate confirmation coming back)."""
+    """Loads a carrier's email may be about: our brokered loads open for offers, and
+    those booked with this very sender (the signed rate confirmation coming back).
+    Loads we haul ourselves (direction carrier) never take carriers' offers."""
     since = datetime.now(UTC) - LOOKBACK
     statuses = [*OPEN_FOR_OFFERS, LoadStatus.BOOKED]
     found = await storage.find(LoadQuery(statuses=statuses, created_after=since, limit=1000))
     sender = sender.lower()
-    return [load for load in found if load.status in OPEN_FOR_OFFERS
-            or (load.carrier and (load.carrier.email or "").lower() == sender)]  # fmt: skip
+    return [load for load in found if load.direction is Direction.BROKERED and (
+        load.status in OPEN_FOR_OFFERS
+        or (load.carrier and (load.carrier.email or "").lower() == sender))]  # fmt: skip
 
 
 def mail_thread(msg: MailMessage) -> list[str]:

@@ -18,12 +18,14 @@ from typing import Any, Literal, Protocol
 from dispatch.adapters.messaging.telegram import Button, TelegramBot, escape
 from dispatch.adapters.storage.sheets_layout import EQUIPMENT_NAMES
 from dispatch.config import TenantConfig
-from dispatch.domain import EquipmentType, Load, Offer
+from dispatch.domain import Load, Offer
+from dispatch.domain.models import EQUIPMENT_LABELS
 from dispatch.flows.base import ApprovalRequest
 from dispatch.infra.system_db import SystemDB
 from dispatch.ports.base import Port
 from dispatch.ports.documents import RenderedDocument
 from dispatch.tools.replies import accept_text, counter_text, decline_text
+from dispatch.truck_dispatch import Candidate, Shortlist
 
 log = logging.getLogger(__name__)
 
@@ -35,25 +37,35 @@ CATEGORY_TITLES = {
 }
 DECISION_LABELS = {"approve": "✅ Approve", "reject": "❌ Reject"}
 DECIDED = {"approve": "✅ Approved", "reject": "❌ Rejected", "edit": "✏️ Edited"}
-EQUIPMENT_LABELS = {
-    EquipmentType.VAN: "Dry van",
-    EquipmentType.REEFER: "Reefer",
-    EquipmentType.FLATBED: "Flatbed",
-    EquipmentType.STEP_DECK: "Step deck",
-    EquipmentType.POWER_ONLY: "Power only",
-    EquipmentType.OTHER: "Other equipment",
-}
 
 
 class Notifier(Protocol):
+    """`to`: a dispatcher by name (a truck's cards go to whoever marked it free);
+    otherwise the load's dispatcher, or the group."""
+
     async def new_load(self, load: Load, sheet: RenderedDocument | None, category: str) -> None: ...
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
+    async def approval(
+        self,
+        thread_id: str,
+        approval: ApprovalRequest,
+        load: Load | None,
+        *,
+        to: str | None = None,
+    ) -> bool:
         """Send the card once; calling again for the same approval does nothing.
         Returns whether a card was sent now."""
         ...
 
-    async def notice(self, text: str, load: Load | None = None) -> None: ...
+    async def notice(
+        self, text: str, load: Load | None = None, *, to: str | None = None
+    ) -> None: ...
+
+    async def card(
+        self, text: str, buttons: list[list[Button]], *, to: str | None = None
+    ) -> str | None:
+        """A message (HTML `text`) with buttons; returns where it went ("chat:message")."""
+        ...
 
     async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
         """A tender deadline reminder (HTML `text`), with a “Decide again” button when
@@ -72,16 +84,29 @@ class RecordingNotifier:
                                        "sheet": sheet.filename if sheet else None}))  # fmt: skip
         log.info("new %s %s (%s)", category, load.refs.shipment_id or load.id, load.lane())
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
+    async def approval(
+        self,
+        thread_id: str,
+        approval: ApprovalRequest,
+        load: Load | None,
+        *,
+        to: str | None = None,
+    ) -> bool:
         if any(kind == "approval" and data["id"] == approval.id for kind, data in self.sent):
             return False
         self.sent.append(("approval", {"id": approval.id, "action": approval.action,
-                                       "thread_id": thread_id}))  # fmt: skip
+                                       "thread_id": thread_id, "to": to}))  # fmt: skip
         return True
 
-    async def notice(self, text: str, load: Load | None = None) -> None:
+    async def notice(self, text: str, load: Load | None = None, *, to: str | None = None) -> None:
         self.sent.append(("notice", text))
         log.info("notice: %s", text)
+
+    async def card(
+        self, text: str, buttons: list[list[Button]], *, to: str | None = None
+    ) -> str | None:
+        self.sent.append(("card", {"text": text, "buttons": buttons, "to": to}))
+        return f"recorded:{len(self.sent)}"
 
     async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
         self.sent.append(("deadline", {"load_id": load.id, "text": text,
@@ -134,6 +159,9 @@ def load_card(load: Load, category: str) -> str:
         lines.append(escape(" · ".join(facts)))
     if load.response_required_by:
         lines.append(f"⏰ Respond by {escape(_when(load.response_required_by))}")
+    if load.truck is not None:
+        hauler = f" · {load.carrier.name}" if load.carrier else ""
+        lines.append(escape(f"🚛 Truck {load.truck.unit_number}{hauler}"))
     if load.assigned_dispatcher:
         lines.append(f"👤 {escape(load.assigned_dispatcher)}")
     if load.low_confidence_fields:
@@ -382,6 +410,8 @@ APPROVAL_CARDS: dict[str, CardBuilder] = {
 
 def approval_card(approval: ApprovalRequest, load: Load | None, boards: Sequence[str] = ()) -> str:
     """The question behind the Approve button, in words: what happens if pressed."""
+    if approval.card:  # written by the step that asks (HTML)
+        return approval.card
     build = APPROVAL_CARDS.get(approval.action)
     card = build(approval.args, load, boards) if build else None
     title, lines = card or _generic_card(approval.action, approval.args, load)
@@ -390,6 +420,96 @@ def approval_card(approval: ApprovalRequest, load: Load | None, boards: Sequence
 
 def decided_card(text: str, decision: str, who: str) -> str:
     return f"{text}\n\n{DECIDED.get(decision, decision)} by {escape(who)}"
+
+
+# --- trucks (direction carrier) ----------------------------------------------------------
+
+TRUCK_BUTTONS_PER_ROW = 3
+
+
+def _pick_line(n: int, c: Candidate) -> list[str]:
+    m = c.match
+    days = f"{m.pickup_date:%m/%d}" + (f" → {m.delivery_date:%m/%d}" if m.delivery_date else "")
+    market = f" · {c.market_pct:+.0%} market" if c.market_pct is not None else ""
+    estimated = " (est.)" if c.miles_estimated else ""
+    reload = f" · {c.reloads} out of {m.destination}" if c.reloads is not None else ""
+    broker = m.broker_name or "broker ?"
+    mc = f" MC {m.broker_mc}" if m.broker_mc else ""
+    check = " ✓" if c.broker_check == "ok" else " (not checked)"
+    posted = f"${m.rate:,.0f}" if m.rate is not None else "no rate posted"
+    return [
+        f"<b>#{n} {escape(m.lane())}</b> · {escape(days)}",
+        escape(f"{posted} · {c.loaded_miles} mi{estimated} · ${c.rpm:.2f}/mi · all-in "
+               f"${c.all_in_rpm:.2f} ({c.deadhead_miles} mi empty){market}{reload}"),
+        escape(f"{broker}{mc}{check} · bid ${c.bid:,.0f}"),
+    ]  # fmt: skip
+
+
+def shortlist_card(shortlist: Shortlist, *, truck: str, who: str, when: str) -> str:
+    """The loads found for a truck marked free, best first, with what each pays."""
+    head = [
+        f"🚚 <b>{escape(truck)}</b> · free in {escape(shortlist.place)}, {escape(when)}",
+        escape(who),
+    ]
+    found = (f"{shortlist.searched} loads found, {len(shortlist.excluded)} set aside"
+             if shortlist.searched else "No loads found on the boards")  # fmt: skip
+    lines = [*head, escape(found + (": best first." if shortlist.picks else "."))]
+    for n, c in enumerate(shortlist.picks, start=1):
+        lines += ["", *_pick_line(n, c)]
+    if shortlist.excluded:
+        shown = shortlist.excluded[:3]
+        lines += ["", "Set aside:"] + [escape(f"· {e.lane}: {e.reason}") for e in shown]
+        if more := len(shortlist.excluded) - len(shown):
+            lines.append(escape(f"· and {more} more"))
+    if shortlist.notes:
+        lines += ["", *(escape(f"ℹ️ {note}") for note in shortlist.notes)]
+    return "\n".join(lines)
+
+
+def shortlist_buttons(availability_id: str, round_: int, picks: int) -> list[list[Button]]:
+    """“Bid #n” for each pick, then Refresh and Done. The list's round is in each
+    button: a press on an older list is recognized and refused."""
+    base = f"tk:{availability_id}:{round_}"
+    bids = [(f"✉️ Bid #{n}", f"{base}:bid:{n}") for n in range(1, picks + 1)]
+    rows = [bids[i : i + TRUCK_BUTTONS_PER_ROW] for i in range(0, len(bids), TRUCK_BUTTONS_PER_ROW)]
+    return [*rows, [("🔄 Refresh", f"{base}:refresh"), ("✖ Done", f"{base}:done")]]
+
+
+def truck_question(
+    load: Load, choices: Sequence[tuple[str, str]]
+) -> tuple[str, list[list[Button]]]:
+    """“Which truck?” for a rate confirmation no bid or phone booking matched: a button
+    per truck (label, truck id), and “Not ours”."""
+    o = load.origin
+    pickup = _when(o.appointment.start if o and o.appointment else None)
+    rate = load.rates.linehaul
+    lines = [f"🚛 <b>Which truck is rate confirmation {escape(load.refs.shipment_id or load.id)}"
+             " for?</b>"]  # fmt: skip
+    if load.customer_name:
+        lines.append(escape(load.customer_name))
+    lines.append(f"<b>{escape(load.lane())}</b>")
+    lines.append(escape(f"Pickup {pickup}" + (f" · {_money(rate)}" if rate is not None else "")))
+    lines.append("No bid or phone booking of ours matched it.")
+    picks = [(label, f"lt:{load.id}:{truck_id}") for label, truck_id in choices]
+    rows = [picks[i : i + 2] for i in range(0, len(picks), 2)]
+    return "\n".join(lines), [*rows, [("✖ Not ours", f"lt:{load.id}:none")]]
+
+
+def bid_card(n: int, c: Candidate, *, unit: str, to: str, subject: str, text: str) -> str:
+    """The approval card of a bid: the exact email, who gets it, for how much."""
+    return "\n".join(
+        [
+            f"🔔 <b>Bid #{n} for truck {escape(unit)}: ${c.bid:,.0f}</b>",
+            escape(
+                f"{c.match.lane()}, pickup {c.match.pickup_date:%m/%d} · "
+                f"${c.rpm:.2f}/mi, all-in ${c.all_in_rpm:.2f}"
+            ),
+            f"To: {escape(to)}",
+            f"Subject: {escape(subject)}",
+            "",
+            f"<i>{escape(text)}</i>",
+        ]
+    )
 
 
 # Where an undecided tender stands, for its deadline reminder
@@ -437,8 +557,9 @@ class TelegramNotifier:
         self.config = config
         self.db = db
 
-    def _chat(self, load: Load | None) -> str | None:
-        dispatcher = self.config.dispatcher(load.assigned_dispatcher) if load else None
+    def _chat(self, load: Load | None, to: str | None = None) -> str | None:
+        name = to or (load.assigned_dispatcher if load else None)
+        dispatcher = self.config.dispatcher(name)
         if dispatcher and dispatcher.telegram_id:
             return str(dispatcher.telegram_id)
         if self.bot.group_chat_id:
@@ -458,7 +579,14 @@ class TelegramNotifier:
             else:
                 await self.bot.send_message(chat, text)
 
-    async def approval(self, thread_id: str, approval: ApprovalRequest, load: Load | None) -> bool:
+    async def approval(
+        self,
+        thread_id: str,
+        approval: ApprovalRequest,
+        load: Load | None,
+        *,
+        to: str | None = None,
+    ) -> bool:
         card, _ = await asyncio.to_thread(
             self.db.card_for,
             self.config.tenant_id,
@@ -468,7 +596,7 @@ class TelegramNotifier:
         )
         if card.message_id or card.status != "pending":
             return False  # already sent
-        chat = self._chat(load)
+        chat = self._chat(load, to)
         if chat is None:
             log.warning("no Telegram chat for approval %s", approval.id)
             return False
@@ -484,12 +612,22 @@ class TelegramNotifier:
         await asyncio.to_thread(self.db.set_card_message, card.token, chat, str(message_id))
         return True
 
-    async def notice(self, text: str, load: Load | None = None) -> None:
-        chat = self._chat(load)
+    async def notice(self, text: str, load: Load | None = None, *, to: str | None = None) -> None:
+        chat = self._chat(load, to)
         if chat is None:
             log.warning("no Telegram chat for a notice: %s", text)
             return
         await self.bot.send_message(chat, escape(text))
+
+    async def card(
+        self, text: str, buttons: list[list[Button]], *, to: str | None = None
+    ) -> str | None:
+        chat = self._chat(None, to)
+        if chat is None:
+            log.warning("no Telegram chat for a card")
+            return None
+        message_id = await self.bot.send_message(chat, text, buttons=buttons)
+        return f"{chat}:{message_id}"
 
     async def deadline(self, load: Load, text: str, *, decide_again: bool) -> None:
         chat = self._chat(load)

@@ -19,6 +19,7 @@ class ApprovalRequest(BaseModel):
     args: dict[str, Any]
     description: str
     allowed_decisions: list[str] = Field(default_factory=lambda: ["approve", "edit", "reject"])
+    card: str | None = None  # the card's text (HTML), when the asking step wrote it
 
 
 class Decision(BaseModel):

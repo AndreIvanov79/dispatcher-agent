@@ -16,7 +16,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from dispatch.domain.models import Load, LoadRefs, Rates, Stop
+from dispatch.domain.models import Direction, Load, LoadRefs, Rates, Stop
 from dispatch.domain.status import LoadStatus
 
 # Before the shipper has an answer the load may still change with their emails.
@@ -52,7 +52,11 @@ def _company(name: str | None) -> str:
 
 
 def same_shipment(stored: Load, new: Load) -> bool:
-    """Same shipment id, and the same customer when both emails name one."""
+    """Same direction and shipment id, and the same customer when both emails name one.
+    (A shipper's tender and a broker's rate confirmation never merge, even with equal
+    numbers.)"""
+    if stored.direction is not new.direction:
+        return False
     if not new.refs.shipment_id or stored.refs.shipment_id != new.refs.shipment_id:
         return False
     if stored.status is LoadStatus.CANCELLED:
@@ -82,7 +86,11 @@ def merge_repeat(stored: Load, new: Load) -> Repeat:
     refs = _merge_refs(stored.refs, new.refs, found)
     if refs != stored.refs:
         update["refs"] = refs
-    rates = _merge_rates(stored.rates, new.rates, found)
+    pay: list[Difference] = []
+    rates = _merge_rates(stored.rates, new.rates, pay)
+    if stored.direction is Direction.CARRIER and not can_change(stored):
+        return _revised_rate_con(stored, new, update, found, pay)
+    found += pay
     if rates != stored.rates:
         update["rates"] = rates
 
@@ -90,6 +98,22 @@ def merge_repeat(stored: Load, new: Load) -> Repeat:
         return Repeat(stored, [t for d in found if d.conflict for t in d.texts])
     changes = [t for d in found for t in d.texts]
     if not update:
+        return Repeat(stored, changes)
+    update["low_confidence_fields"] = new.low_confidence_fields
+    return Repeat(stored.model_copy(update=update), changes, updated=True)
+
+
+def _revised_rate_con(
+    stored: Load, new: Load, update: dict[str, Any], found: list[Difference],
+    pay: list[Difference],
+) -> Repeat:  # fmt: skip
+    """A broker's revised rate confirmation for a load our truck hauls: its stops and
+    numbers are taken even once booked (the driver goes by them); a different pay is
+    only told: the agreed one stays until people settle it."""
+    changes = [t for d in found for t in d.texts]
+    changes += [f"{t} (not changed: settle it with the broker)"
+                for d in pay if d.conflict for t in d.texts]  # fmt: skip
+    if not update or stored.status is LoadStatus.CANCELLED:
         return Repeat(stored, changes)
     update["low_confidence_fields"] = new.low_confidence_fields
     return Repeat(stored.model_copy(update=update), changes, updated=True)

@@ -46,6 +46,8 @@ def test_a_shipment_is_matched_by_id_and_customer() -> None:
     assert not same_shipment(load(), load(customer_name="Other Freight"))
     assert not same_shipment(load(), load(refs=LoadRefs(shipment_id="S-101")))
     assert not same_shipment(load(status=LoadStatus.CANCELLED), load())
+    # a broker's rate confirmation with the same number is not the shipper's tender
+    assert not same_shipment(load(), load(direction=Direction.CARRIER))
 
 
 def test_the_same_tender_again_changes_nothing() -> None:
@@ -106,3 +108,26 @@ def test_notes_never_count_as_a_change() -> None:
 def test_a_held_load_counts_as_its_status_before_the_hold() -> None:
     assert can_change(load(status=LoadStatus.ON_HOLD, hold_from=LoadStatus.PARSED))
     assert not can_change(load(status=LoadStatus.ON_HOLD, hold_from=LoadStatus.BOOKED))
+
+
+def test_a_revised_rate_con_moves_a_booked_truck_load_but_not_its_pay() -> None:
+    booked = load(direction=Direction.CARRIER, status=LoadStatus.BOOKED)
+    revised = load(
+        id="ld_other",
+        direction=Direction.CARRIER,
+        status=LoadStatus.PARSED,
+        rates=Rates(linehaul=Decimal("2600")),
+        stops=[stop(1, StopType.PICKUP, "Boston", 6), stop(2, StopType.DELIVERY, "Taunton", 7)],
+    )
+    repeat = merge_repeat(booked, revised)
+    assert repeat.updated and repeat.load.stops == revised.stops  # the driver goes by these
+    assert repeat.load.rates == booked.rates and repeat.load.status is LoadStatus.BOOKED
+    assert repeat.changes == [
+        "pickup Wed 03/04 07:00 → Fri 03/06 07:00",
+        "delivery Thu 03/05 07:00 → Sat 03/07 07:00",
+        "linehaul $2,500.00 → $2,600.00 (not changed: settle it with the broker)",
+    ]
+    same_pay = merge_repeat(booked, revised.model_copy(update={"rates": booked.rates}))
+    assert "linehaul" not in " ".join(same_pay.changes)
+    only_pay = merge_repeat(booked, booked.model_copy(update={"rates": revised.rates}))
+    assert (only_pay.updated, len(only_pay.changes)) == (False, 1)

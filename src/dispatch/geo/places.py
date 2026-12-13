@@ -15,6 +15,7 @@ import unicodedata
 from functools import cache
 from importlib import resources
 
+from dispatch.geo.distance import haversine_miles
 from dispatch.ports.base import NotFoundError
 
 LatLon = tuple[float, float]
@@ -79,6 +80,18 @@ def _places() -> dict[tuple[str, str], LatLon]:
         # Rows come in priority order (incorporated, then larger): the first one wins.
         found.setdefault((state, normalize(name)), (float(lat), float(lon)))
     return found
+
+
+@cache
+def _named_places() -> list[tuple[str, str, LatLon]]:
+    return [(state, name, (float(lat), float(lon)))
+            for state, name, lat, lon in _rows("places.tsv.gz")]  # fmt: skip
+
+
+def nearest_place(at: LatLon) -> str:
+    """ "City, ST" of the place in the tables nearest to a position (an ELD's)."""
+    state, name, _ = min(_named_places(), key=lambda row: haversine_miles(at, row[2]))
+    return f"{name}, {state}"
 
 
 def split_city_state(text: str) -> tuple[str, str] | None:

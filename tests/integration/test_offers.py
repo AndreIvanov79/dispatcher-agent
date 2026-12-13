@@ -255,3 +255,24 @@ async def test_an_answer_about_a_load_that_is_gone_is_a_notice() -> None:
         outcome = await d.flow.process("m1", email)
     assert outcome.status == "finished"
     assert d.notices()[0].endswith("It answers our mail about load ld_gone, which is gone.")
+
+
+async def test_loads_we_haul_take_no_carrier_mail() -> None:
+    """A carrier-direction load booked for a client's truck is never matched to carrier
+    mail: an attachment from the client is not a signed rate confirmation."""
+    from dispatch.domain import BookedCarrier, Direction, LoadRefs, TruckAssignment
+    from dispatch.offers import linkable
+
+    storage = build_providers(make_config()).storage
+    client = BookedCarrier(name="Client Carrier", mc_number="223344",
+                           email="ops@client.example", rate=Decimal(1425))  # fmt: skip
+    ours = Load(tenant_id="test", direction=Direction.CARRIER, status=LoadStatus.BOOKED,
+                refs=LoadRefs(shipment_id="BP-1"), carrier=client,
+                truck=TruckAssignment(truck_id="tr_1", unit_number="101"))  # fmt: skip
+    brokered = ours.model_copy(update={"id": "ld_brokered", "direction": Direction.BROKERED,
+                                       "truck": None})  # fmt: skip
+    await storage.upsert(ours)
+    await storage.upsert(brokered)
+    found = await linkable(storage, "OPS@client.example")
+    assert [ld.id for ld in found] == ["ld_brokered"]
+    assert ours.carrier is not None and ours.carrier.offer_id is None

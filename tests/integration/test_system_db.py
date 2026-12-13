@@ -7,10 +7,13 @@ import os
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from dispatch.domain import Availability
+from dispatch.domain.models import utcnow
 from dispatch.infra.mail_links import MailLink
 from dispatch.infra.system_db import SystemDB
 
@@ -177,3 +180,55 @@ def test_mail_about_a_load_finds_its_answers(db: SystemDB, tenant: str) -> None:
     assert db.link_of(tenant, ["<x@carrier>"]) is None
     assert db.link_of(tenant, []) is None
     assert db.link_of("another-tenant", ["<counter-1@acme>"]) is None
+
+
+def test_many_bids_do_not_push_out_other_sent_mail(
+    db: SystemDB, tenant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime(2026, 12, 12, 15, tzinfo=UTC)
+    clock = iter(start + timedelta(seconds=i) for i in range(100))
+    monkeypatch.setattr("dispatch.infra.system_db.utcnow", lambda: next(clock))
+    db.link_mail(tenant, "<counter-1@acme>", "ld_1", "counter_offer")
+    db.link_mail(tenant, "<ratecon-2@acme>", "ld_2", "rate_confirmation")
+    for n in range(5):
+        db.link_mail(tenant, f"<bid-{n}@acme>", "av_1", f"bid:mockboard:SB-{n}")
+    assert db.recent_sent_mail(tenant, limit=3) == [
+        "<bid-4@acme>", "<bid-3@acme>", "<bid-2@acme>", "<ratecon-2@acme>", "<counter-1@acme>"
+    ]  # fmt: skip
+
+
+def free(tenant: str, truck: str = "tr_101", place: str = "Savannah, GA") -> Availability:
+    return Availability(tenant_id=tenant, truck_id=truck, unit_number=truck[3:], place=place,
+                        available_from=utcnow(), set_by="Anna")  # fmt: skip
+
+
+def test_a_truck_is_free_in_one_place_at_a_time(db: SystemDB, tenant: str) -> None:
+    first = free(tenant)
+    assert db.open_availability(first) is None
+    assert db.open_availability(free(tenant, "tr_102")) is None
+    second = free(tenant, place="Macon, GA")
+    replaced = db.open_availability(second)
+    assert replaced is not None and (replaced.id, replaced.status) == (first.id, "cancelled")
+    open_now = {a.truck_id: a.place for a in db.open_availabilities(tenant)}
+    assert open_now == {"tr_101": "Macon, GA", "tr_102": "Savannah, GA"}
+    booked = db.close_availability(tenant, second.id, "booked", load_id="ld_1")
+    assert booked is not None and (booked.status, booked.load_id) == ("booked", "ld_1")
+    assert db.close_availability(tenant, second.id, "cancelled") is None  # closed already
+    stored = db.availability(tenant, second.id)
+    assert stored is not None and stored.status == "booked" and stored.closed_at is not None
+    assert db.open_availabilities(f"{tenant}-other") == []
+
+
+def test_marks_at_once_leave_one_open(db: SystemDB, tenant: str) -> None:
+    marks = [free(tenant, place=f"Place {i}, GA") for i in range(6)]
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(db.open_availability, marks))
+    assert len(db.open_availabilities(tenant)) == 1
+
+
+def test_a_truck_run_keeps_its_notes(db: SystemDB, tenant: str) -> None:
+    item = free(tenant)
+    db.open_availability(item)
+    assert db.availability_extra(tenant, item.id) == {}
+    db.set_availability_extra(tenant, item.id, {"shortlist": [{"id": "m1"}]})
+    assert db.availability_extra(tenant, item.id) == {"shortlist": [{"id": "m1"}]}

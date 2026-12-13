@@ -38,21 +38,36 @@ class SearchCriteria(BaseModel):
     destination_states: list[str] = Field(default_factory=list)
     equipment: EquipmentType
     pickup_date: date
-    max_deadhead_miles: int = 150
+    pickup_date_to: date | None = None  # a window of pickup days; None: that day only
+    max_deadhead_miles: int = 150  # the search radius around the origin
 
 
 class LoadMatch(BaseModel):
+    """A load posted on a board. Boards leave out much of it; what is missing stays None."""
+
     board: str
     external_id: str
-    origin: str
+    origin: str  # "City, ST"
     destination: str
     pickup_date: date
+    delivery_date: date | None = None
     equipment: EquipmentType
-    rate: Decimal | None = None
-    miles: int | None = None
+    length_ft: int | None = None
+    weight_lbs: int | None = None
+    rate: Decimal | None = None  # None: "call for rate"
+    miles: int | None = None  # loaded miles, as the board gives them
     broker_name: str | None = None
-    broker_mc: str | None = None
-    contact: str | None = None
+    broker_mc: str | None = None  # digits only
+    contact: str | None = None  # the contact line as posted
+    contact_email: str | None = None
+    contact_phone: str | None = None
+
+    @property
+    def match_id(self) -> str:
+        return f"{self.board}:{self.external_id}"
+
+    def lane(self) -> str:
+        return f"{self.origin} → {self.destination}"
 
 
 class TruckMatch(BaseModel):

@@ -36,7 +36,7 @@ from dispatch.runtime_langchain.agents import build_tool_agent
 from dispatch.tools import Tool
 
 ModelFactory = Callable[[str], BaseChatModel]
-State = Any  # the graph's state: a TypedDict with load_id and the claude_* channels
+State = Any  # the graph's state: a TypedDict with the step's subject and the claude_* channels
 
 
 def merge_runs(old: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[str, Any]:
@@ -62,8 +62,9 @@ class AgentResult:
 @dataclass(frozen=True)
 class AgentStep:
     spec: tender.AgentSpec
-    task: Callable[[str], str]  # load id → the agent's task
+    task: Callable[[str], str]  # the subject's id → the agent's task
     finish: Callable[[Any, AgentResult], Awaitable[Any]]  # → state update
+    subject: str = "load_id"  # the state key holding what the agent works on
 
 
 def final_text(result: dict[str, Any]) -> str:
@@ -130,7 +131,7 @@ class AgentSteps:
             )
 
             async def lc_node(state: State) -> State:
-                task = step.task(state["load_id"] or "")
+                task = step.task(state[step.subject] or "")
                 result = await lc_agent.ainvoke({"messages": [HumanMessage(task)]})
                 update: State = await step.finish(state, langchain_result(result))
                 return update
@@ -160,7 +161,7 @@ class AgentSteps:
             run = (
                 AgentRun.model_validate(saved)
                 if saved
-                else claude.start(step.task(state["load_id"] or ""))
+                else claude.start(step.task(state[step.subject] or ""))
             )
             raw = (state.get("claude_decisions") or {}).get(name) or {}
             decisions = {k: Decision.model_validate(v) for k, v in raw.items()}

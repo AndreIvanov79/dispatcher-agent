@@ -1,0 +1,52 @@
+{
+  "input": "fixtures/emails/rate_confirmation_dispatch_anon.txt",
+  "expected": {
+    "document_type": "rate_confirmation",
+    "customer_name": "Quillstone Logistics",
+    "shipment_id": "QL-48213",
+    "references": [
+      {"name": "pickup_number", "value": "PU-5521"}
+    ],
+    "equipment": "V",
+    "commodity": "Paper rolls",
+    "weight_lbs": 38000,
+    "linehaul_rate_usd": 2900.0,
+    "response_required_by_local": null,
+    "response_timezone": null,
+    "stops": [
+      {
+        "sequence": 1,
+        "type": "pickup",
+        "facility_account": null,
+        "facility_name": "Coastal Paper Co",
+        "address_line": null,
+        "city": "Savannah",
+        "state": "GA",
+        "postal_code": "31408",
+        "phone": null,
+        "appointment_local": "2026-12-14T08:00",
+        "timezone": "America/New_York"
+      },
+      {
+        "sequence": 2,
+        "type": "delivery",
+        "facility_account": null,
+        "facility_name": "Lone Star Distribution",
+        "address_line": null,
+        "city": "Dallas",
+        "state": "TX",
+        "postal_code": "75212",
+        "phone": null,
+        "appointment_local": "2026-12-16T10:00",
+        "timezone": "America/Chicago"
+      }
+    ],
+    "special_instructions": [
+      "Pickup number PU-5521 is required at the gate",
+      "Detention after 2 hours free",
+      "Driver must keep tracking on until delivery"
+    ],
+    "low_confidence_fields": []
+  },
+  "notes": "Synthetic rate confirmation from a made-up broker for a truck of the made-up test fleet (MC 223344), no street addresses. It answers a bid on the seeded board's SB-1001."
+}

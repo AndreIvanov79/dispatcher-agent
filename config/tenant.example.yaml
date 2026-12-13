@@ -127,6 +127,37 @@ pricing:
 negotiation:
   mode: rules
 
+# The trucks we dispatch (direction carrier): our client carriers and their trucks.
+# DISPATCH_FLEET_SOURCE in .env picks where they come from: `config` (here) or
+# `storage` (the main database). No people here: client names come from CARRIERS and
+# drivers from DRIVERS in .env. Dispatchers mark a truck free with
+# `/free <unit> <City, ST> [MM/DD [HH:MM]]`, busy with `/busy <unit>`; `/fleet` lists them.
+# fleet:
+#   carriers:
+#     - {mc: "123456", dot: "1234567"}
+#   trucks:
+#     - unit: "101"
+#       carrier_mc: "123456"
+#       equipment: V                # V, R, F, SD, PO
+#       length_ft: 53
+#       home: "Savannah, GA"
+#       eld_vehicle_id: "veh-101"   # the truck in the ELD (Motive, Samsara)
+#       # its own limits (default: truck_dispatch below)
+#       # max_deadhead_miles: 120
+#       # min_rpm: 2.25
+#       # avoid_states: [NY, NJ]
+
+# Finding loads for a free truck. Thresholds are examples; set your own.
+# DISPATCH_DRIVER_MESSAGES in .env: `dispatcher` (instructions come to the dispatcher,
+# who forwards them) or `driver` (the bot writes to the driver after an approval).
+truck_dispatch:
+  mode: rules
+  show_rate: false          # does the driver see the rate in the instructions
+  max_deadhead_miles: 150
+  min_rpm: 2.0              # $ per loaded mile
+  shortlist_size: 5
+  free_for_hours: 48        # a /free mark expires after this
+
 # Tender response deadlines: one reminder this long before an undecided tender is due
 # (with a "Decide again" button when nobody decided it) and one notice when it is past
 # due. Nothing is ever declined automatically.

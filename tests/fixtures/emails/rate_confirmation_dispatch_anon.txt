@@ -1,0 +1,25 @@
+From: Load Desk <loads@quillstone-logistics.example>
+To: dispatch@acme-freight.example
+Subject: Rate Confirmation - Load QL-48213
+
+Hello,
+
+Thank you for covering this load. Please sign and return the rate confirmation
+before the truck is dispatched.
+
+RATE CONFIRMATION
+Broker: Quillstone Logistics, MC 614402
+Carrier: Pine Road Trucking LLC, MC 223344
+
+Load #: QL-48213
+Pickup: 12/14/2026 08:00, Coastal Paper Co, Savannah, GA 31408
+Delivery: 12/16/2026 10:00, Lone Star Distribution, Dallas, TX 75212
+Commodity: Paper rolls
+Weight: 38,000 lbs
+Equipment: 53' Dry Van
+Agreed rate: $2,900.00 all-in
+
+Pickup number PU-5521 is required at the gate.
+Detention after 2 hours free. Driver must keep tracking on until delivery.
+
+Quillstone Logistics

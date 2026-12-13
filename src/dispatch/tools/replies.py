@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from dispatch.domain import BookedCarrier, Load, Offer
+from dispatch.domain import BookedCarrier, Carrier, Load, Offer, Truck
+from dispatch.domain.models import EQUIPMENT_LABELS
+from dispatch.ports.loadboard import LoadMatch
 
 
 def accept_text(load: Load, note: str | None = None) -> str:
@@ -57,3 +59,41 @@ def rate_con_text(load: Load, carrier: BookedCarrier) -> str:
             "to this email before the truck is dispatched.",
         ]
     )
+
+
+# --- brokers (our trucks) ----------------------------------------------------------------
+
+
+def bid_subject(match: LoadMatch) -> str:
+    ref = f" #{match.external_id}" if match.external_id else ""
+    return f"Truck for your load{ref}: {match.lane()}, pickup {match.pickup_date:%m/%d}"
+
+
+def bid_text(
+    match: LoadMatch,
+    truck: Truck,
+    carrier: Carrier | None,
+    *,
+    empty_in: str,
+    amount: Decimal,
+) -> str:
+    """The broker gets this, word for word (the approval card shows it first)."""
+    length = f"{truck.equipment_length_ft}' " if truck.equipment_length_ft else ""
+    who = carrier.name if carrier else "our carrier"
+    ids = [f"MC {carrier.mc_number}" if carrier and carrier.mc_number else "",
+           f"DOT {carrier.dot_number}" if carrier and carrier.dot_number else ""]  # fmt: skip
+    known = ", ".join(i for i in ids if i)
+    ref = f" (your #{match.external_id})" if match.external_id else ""
+    lines = [
+        f"We have a truck for your load {match.lane()}, pickup {match.pickup_date:%m/%d}{ref}.",
+        "\n".join(
+            [
+                f"Truck: unit {truck.unit_number}, {length}{EQUIPMENT_LABELS[truck.equipment]}, "
+                f"empty in {empty_in}",
+                f"Carrier: {who}{f' ({known})' if known else ''}",
+                f"Rate: ${amount:,.2f} all in",
+            ]
+        ),
+        "If it works, please send the rate confirmation as a reply to this email.",
+    ]
+    return "\n\n".join(lines)

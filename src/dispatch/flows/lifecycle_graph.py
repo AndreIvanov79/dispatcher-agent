@@ -1,4 +1,6 @@
-"""A load's own run, brokered side: one thread per load (`tenant:load:<id>`).
+"""A load's own run: one thread per load (`tenant:load:<id>`).
+
+Brokered (a shipper's tender):
 
     price → shipper_desk ─(accepted)→ loadboard ─(posted)→ wait: offer → vet → negotiation
                          ├─(declined)→ END    └─(not posted)→ wait: post_again → loadboard
@@ -7,14 +9,22 @@
     negotiation ─(booked)→ wait: rate_con_signed | dispatched → dispatched → END
                 └─(not yet: countered, or waiting for better)→ wait: offer (afresh)
 
-It starts when an email brings a brokered tender (the inbound graph hands over) and
-can last days. A `wait` step pauses on `interrupt()` until the worker delivers an
-event the step names: an offer, a reply, a dispatcher's "decide again". Nobody is
-asked to approve a wait. Approvals inside agent steps pause the run as before.
+Carrier (a broker's rate confirmation for one of our trucks, or `/booked`):
+
+    (truck matched?) ─(no)→ ask_truck → wait: truck ─(chosen)→ carrier_booked
+                     │                              └─(not ours)→ END (cancelled)
+                     └─(yes)→ carrier_booked → wait: dispatched | rate_con → dispatched → END
+
+It starts when an email brings a brokered tender or a rate confirmation for our trucks
+(the inbound graph hands over), and can last days. A `wait` step pauses on
+`interrupt()` until the worker delivers an event the step names: an offer, a reply, a
+dispatcher's "decide again". Nobody is asked to approve a wait. Approvals inside agent
+steps pause the run as before.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, TypedDict
 
@@ -22,11 +32,14 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from dispatch.domain import LoadStatus
+from dispatch.domain import Direction, LoadStatus, transition
 from dispatch.domain.status import ON_THE_BOARDS
-from dispatch.flows import tender
+from dispatch.flows import ratecon, tender
 from dispatch.flows.agent_steps import AgentResult, AgentStep, AgentSteps, merge_runs
+from dispatch.flows.inbound import InboundServices
+from dispatch.infra.idempotency import Outbox
 from dispatch.negotiation import judge, next_step
+from dispatch.notify import truck_question
 from dispatch.vetting import vet_offers
 
 LOAD_VALUES = (
@@ -65,12 +78,13 @@ def is_wait(value: Any) -> bool:
     return isinstance(value, dict) and value.get("type") == EVENT
 
 
-def wait_for(*kinds: str, again: str | None = None) -> Any:
+def wait_for(*kinds: str, again: str | None = None, subject: str = "load_id") -> Any:
     """A step that waits for one of `kinds`. `again`: an agent that runs afresh
-    after the wait (its earlier conversation is dropped)."""
+    after the wait (its earlier conversation is dropped). `subject`: the state key of
+    what the run is about (a load, a truck marked free)."""
 
-    async def wait(state: LoadState) -> LoadState:
-        event = interrupt({"type": EVENT, "waiting_for": list(kinds), "load_id": state["load_id"]})
+    async def wait(state: Any) -> Any:
+        event = interrupt({"type": EVENT, "waiting_for": list(kinds), "load_id": state[subject]})
         update: LoadState = {"last_event": event}
         if again:
             update["claude_runs"] = {again: None}
@@ -93,8 +107,78 @@ def build_lifecycle(
     steps: AgentSteps,
     checkpointer: BaseCheckpointSaver | None,
     alert: Alert = _no_alert,
+    *,
+    services: InboundServices | None = None,
+    outbox: Outbox | None = None,
 ) -> Any:
     storage = ctx.providers.storage
+    services = services or InboundServices()
+    outbox = outbox or Outbox(steps.idempotency, steps.audit, ctx.config.tenant_id)
+
+    async def route(state: LoadState) -> str:
+        load = await storage.get(state["load_id"])
+        if load.direction is Direction.BROKERED:
+            return "price"
+        return "carrier_booked" if load.truck is not None else "ask_truck"
+
+    async def ask_truck(state: LoadState) -> LoadState:
+        """A rate confirmation no truck of ours was matched to: the load's dispatcher
+        says which (free trucks first), or that it is not ours."""
+        load = await storage.get(state["load_id"])
+        fleet = await ratecon.fleet_of(ctx)
+        tenant = ctx.config.tenant_id
+        free = {a.truck_id: a for a in await asyncio.to_thread(
+            services.availabilities.open_availabilities, tenant)}  # fmt: skip
+        trucks = sorted(fleet.trucks, key=lambda t: (t.id not in free, t.unit_number))
+        choices = [(f"🚛 {t.unit_number}" + (f" · {free[t.id].place}" if t.id in free else ""),
+                    t.id) for t in trucks]  # fmt: skip
+        text, buttons = truck_question(load, choices)
+
+        async def send() -> str:
+            return await services.notifier.card(text, buttons, to=load.assigned_dispatcher) or ""
+
+        await outbox.once(outbox.key(load.id, "ask_truck"), "truck_card", send, load_id=load.id)
+        return {}
+
+    async def choose_truck(state: LoadState) -> LoadState:
+        load = await storage.get(state["load_id"])
+        if load.truck is not None or load.status is not LoadStatus.PARSED:
+            return {}  # booked (or closed) meanwhile
+        payload = (state.get("last_event") or {}).get("payload") or {}
+        by = payload.get("by") or "a dispatcher"
+        name = load.refs.shipment_id or load.id
+        if not payload.get("truck_id"):
+            closed = transition(load, LoadStatus.CANCELLED).model_copy(
+                update={"notes": f"Not for our trucks (said {by})."}
+            )
+            await storage.upsert(closed, expected_version=load.version)
+            return {}
+        fleet = await ratecon.fleet_of(ctx)
+        truck = fleet.truck(payload["truck_id"])
+        if truck is None:
+            text = f"Rate confirmation {name}: that truck left the fleet; pick another."
+            await alert(load.id, f"gone:{payload['truck_id']}", text)
+            return {}
+        tenant = ctx.config.tenant_id
+        item = next((a for a in await asyncio.to_thread(
+            services.availabilities.open_availabilities, tenant) if a.truck_id == truck.id),
+            None)  # fmt: skip
+        found = ratecon.TruckFound(truck, f"chosen by {by}", item)
+        await ratecon.book_truck(ctx, services, steps.audit, fleet, load.id, found)
+        return {}
+
+    async def after_choose(state: LoadState) -> str:
+        load = await storage.get(state["load_id"])
+        if load.status is LoadStatus.CANCELLED:
+            return END
+        return "carrier_booked" if load.truck is not None else "wait_truck"
+
+    async def carrier_booked(state: LoadState) -> LoadState:
+        return {}
+
+    def after_carrier_wait(state: LoadState) -> str:
+        event = state.get("last_event") or {}
+        return "wait_carrier" if event.get("kind") == "rate_con" else "dispatched"
 
     async def price(state: LoadState) -> LoadState:
         await tender.price(ctx, state["load_id"])
@@ -163,6 +247,20 @@ def build_lifecycle(
         return "wait_offers" if load.status in ON_THE_BOARDS else "wait_post"
 
     graph = StateGraph(LoadState)
+    graph.add_node("ask_truck", ask_truck)
+    graph.add_node("wait_truck", wait_for("truck"))
+    graph.add_node("choose_truck", choose_truck)
+    graph.add_node("carrier_booked", carrier_booked)
+    # a load booked by phone hears when its rate confirmation came (step 7 waits for it)
+    graph.add_node("wait_carrier", wait_for("dispatched", "rate_con"))
+    graph.add_conditional_edges(START, route, ["price", "ask_truck", "carrier_booked"])
+    graph.add_edge("ask_truck", "wait_truck")
+    graph.add_edge("wait_truck", "choose_truck")
+    graph.add_conditional_edges("choose_truck", after_choose,
+                                ["carrier_booked", "wait_truck", END])  # fmt: skip
+    graph.add_edge("carrier_booked", "wait_carrier")
+    graph.add_conditional_edges("wait_carrier", after_carrier_wait,
+                                ["wait_carrier", "dispatched"])  # fmt: skip
     graph.add_node("price", price)
     graph.add_node("wait_decision", wait_for("decide_again", again="shipper_desk"))
     graph.add_node("wait_post", wait_for("post_again", again="loadboard"))
@@ -171,7 +269,6 @@ def build_lifecycle(
     # an offer while the signed rate con is awaited is only taken in (the load is booked)
     graph.add_node("wait_dispatch", wait_for("rate_con_signed", "dispatched", "offer"))
     graph.add_node("dispatched", dispatched)
-    graph.add_edge(START, "price")
     graph.add_edge("price", "shipper_desk")
     steps.add(
         graph,

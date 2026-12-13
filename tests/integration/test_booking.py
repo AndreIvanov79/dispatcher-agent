@@ -294,3 +294,13 @@ async def test_the_rate_con_shows_the_carrier_and_its_rate_not_the_shippers(desk
     assert "1,000" not in text  # what the shipper pays stays ours
     with pytest.raises(ValueError, match="no booked carrier"):
         render_rate_con(desk.load)
+
+
+def test_a_rate_con_needs_no_offer() -> None:
+    """Loads we haul are booked from a client's truck, not from an offer."""
+    from dispatch.adapters.documents.pdf import render_rate_con
+    from dispatch.domain import BookedCarrier, Direction, Load, LoadStatus
+
+    load = Load(tenant_id="t", direction=Direction.CARRIER, status=LoadStatus.BOOKED,
+                carrier=BookedCarrier(name="Client Carrier", rate=Decimal(1425)))  # fmt: skip
+    assert render_rate_con(load).startswith(b"%PDF")

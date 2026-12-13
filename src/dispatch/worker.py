@@ -37,22 +37,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
-from dispatch import offers
+from dispatch import availability, offers
 from dispatch.adapters.messaging.telegram import TelegramBot, escape
 from dispatch.config import InboxSettings, TenantConfig
-from dispatch.domain import Direction, Load, LoadStatus, Offer
+from dispatch.domain import Availability, Direction, Load, LoadStatus, Offer, Truck
+from dispatch.domain.models import utcnow
 from dispatch.flows import inbound
 from dispatch.flows.base import Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices, mail_thread_id
 from dispatch.flows.lifecycle_graph import load_thread_id
 from dispatch.flows.tender_graph import TenderFlow, open_flow
+from dispatch.geo.places import find_city, nearest_place, split_city_state
 from dispatch.infra.document_store import LocalDocumentStore
 from dispatch.infra.system_db import InboundRecord, LoadEvent, MessageStatus, SystemDB
 from dispatch.intake import MailCategory
@@ -65,14 +69,20 @@ from dispatch.notify import (
     deadline_card,
     decided_card,
 )
-from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port
+from dispatch.ports.base import AuthenticationError, Capability, NotFoundError, Port, PortError
+from dispatch.ports.fleet import Fleet
 from dispatch.ports.mail import MailMessage, MailProvider
 from dispatch.ports.storage import LoadQuery
 from dispatch.postings import take_down, why_take_down
 from dispatch.registry import build_providers
 from dispatch.settings import Settings
+from dispatch.truck_dispatch import Shortlist
 
 log = logging.getLogger(__name__)
+BOOKED_COMMAND = re.compile(
+    r"^/booked(?:@\S+)?\s+#?(?P<unit>[\w-]+)\s+#(?P<n>\d+)\s+\$?(?P<rate>\d[\d,]*(?:\.\d{1,2})?)\s*$"
+)
+BOOKED_USAGE = "Usage: /booked <unit> #<n on its list> <rate>, e.g. /booked 101 #2 1850"
 
 OFFSET_COUNTER = "telegram_update_offset"
 START_COUNTER = "mail_start_epoch"  # when the worker first read mail (scan: new)
@@ -193,7 +203,11 @@ class Worker:
 
     async def _monitor_loop(self) -> None:
         while True:
-            for name, check in (("deadline", self.deadline_pass), ("postings", self.postings_pass)):
+            for name, check in (
+                ("deadline", self.deadline_pass),
+                ("postings", self.postings_pass),
+                ("availability", self.availability_pass),
+            ):
                 try:
                     await check()
                 except Exception:
@@ -331,12 +345,13 @@ class Worker:
 
     async def after_run(self, outcome: RunOutcome, *, resumed: bool = False) -> None:
         load = await self._load(outcome.values.get("load_id"))
+        to = outcome.values.get("dispatcher")  # a truck's run: whoever marked it free
         if outcome.status == "paused":
             for approval in outcome.approvals:
-                await self.notifier.approval(outcome.thread_id, approval, load)
+                await self.notifier.approval(outcome.thread_id, approval, load, to=to)
         elif outcome.status == "failed":
-            await self.notifier.notice(f"⚠️ The run stopped: {outcome.error}", load)
-        elif resumed and load is not None:  # finished, or waiting for the next event
+            await self.notifier.notice(f"⚠️ The run stopped: {outcome.error}", load, to=to)
+        elif resumed and load is not None and not to:  # truck runs say their own news
             await self.notifier.notice(summary(load, outcome.values), load)
 
     # --- events ----------------------------------------------------------------------
@@ -361,7 +376,7 @@ class Worker:
     async def handle_event(self, event: LoadEvent) -> bool:
         outcome = await self.flow.deliver(event.load_id, event.kind, event.payload)
         if outcome is None:
-            current = await self.flow.status(load_thread_id(self.tenant, event.load_id))
+            current = await self.flow.status(self.flow.thread_for(event.load_id))
             if current is None or current.status == "finished":
                 note = "the load's run is not waiting any more"
                 await asyncio.to_thread(self.db.finish_event, event.id, "dropped", note)
@@ -514,16 +529,274 @@ class Worker:
         if command == "/negotiate":
             await self.handle_negotiate_command(message, text, update.get("update_id"))
             return
+        if command == "/free":
+            await self.handle_free_command(message, text)
+            return
+        if command == "/busy":
+            await self.handle_busy_command(message, text)
+            return
+        if command == "/fleet":
+            await self.handle_fleet_command(message)
+            return
+        if command == "/booked":
+            await self.handle_booked_command(message, text)
+            return
         if command in ("/start", "/id"):
-            user = message.get("from", {})
-            known = self.config.dispatcher_by_telegram(user.get("id", 0))
-            reply = f"Your Telegram id: <code>{user.get('id')}</code>"
+            await self.handle_start_command(message)
+
+    async def handle_start_command(self, message: dict[str, Any]) -> None:
+        """Who is writing: a dispatcher, a driver of ours, or someone to add."""
+        assert self.bot is not None
+        user_id = message.get("from", {}).get("id", 0)
+        known = self.config.dispatcher_by_telegram(user_id)
+        fleet = await self._fleet()
+        driver = fleet.driver_by_telegram(user_id) if fleet and not known else None
+        reply = f"Your Telegram id: <code>{user_id}</code>"
+        if known:
+            reply += f"\nYou are {escape(known.name)}: load cards and approvals come here."
+        elif driver and fleet:
+            units = ", ".join(t.unit_number for t in fleet.trucks if t.driver_id == driver.id)
             reply += (
-                f"\nYou are {escape(known.name)}: load cards and approvals come here."
-                if known
-                else "\nAsk your admin to add it to DISPATCHERS in .env (Name:id)."
+                f"\nYou are {escape(driver.name)}, truck {escape(units)}: "
+                "load instructions come here."
             )
-            await self.bot.send_message(message["chat"]["id"], reply)
+        else:
+            reply += (
+                "\nAsk your admin to add it to .env: DISPATCHERS (Name:id) for a dispatcher, "
+                "DRIVERS (Name:id:unit) for a driver."
+            )
+        await self.bot.send_message(message["chat"]["id"], reply)
+
+    async def _fleet(self) -> Fleet | None:
+        source = self.flow.providers.fleet
+        return await source.fleet() if source else None
+
+    async def _dispatcher(self, message: dict[str, Any], forbidden: str) -> str | None:
+        """The dispatcher who wrote, or None (told they may not)."""
+        assert self.bot is not None
+        person = self.config.dispatcher_by_telegram(message.get("from", {}).get("id", 0))
+        if person is None:
+            await self.bot.send_message(message["chat"]["id"], escape(forbidden))
+            return None
+        return person.name
+
+    async def handle_free_command(self, message: dict[str, Any], text: str) -> None:
+        """`/free 101 Savannah, GA [12/15 [08:00]]`: the truck is free there from then."""
+        assert self.bot is not None
+        chat = message["chat"]["id"]
+        person = await self._dispatcher(message, "Only dispatchers can mark trucks free.")
+        if person is None:
+            return
+        try:
+            request = availability.parse_free(text, utcnow())
+        except ValueError as exc:
+            await self.bot.send_message(chat, escape(str(exc)))
+            return
+        fleet = await self._fleet()
+        truck = fleet.truck(request.unit) if fleet else None
+        if truck is None:
+            await self.bot.send_message(
+                chat, escape(f"No truck {request.unit} in the fleet: /fleet lists them.")
+            )
+            return
+        by_eld = request.place is None
+        if request.place is None:
+            place = await self._eld_place(truck)
+            if place is None:
+                await self.bot.send_message(chat, escape(
+                    f"Truck {truck.unit_number} has no ELD position: say where it is, e.g. "
+                    f"/free {truck.unit_number} Savannah, GA."))  # fmt: skip
+                return
+            request = request.at(place, utcnow())
+        assert request.place is not None and request.available_from is not None
+        item = Availability(
+            tenant_id=self.tenant,
+            truck_id=truck.id,
+            unit_number=truck.unit_number,
+            place=request.place,
+            available_from=request.available_from,
+            set_by=person,
+        )
+        replaced = await asyncio.to_thread(self.db.open_availability, item)
+        reply = (
+            f"🟢 Truck {truck.unit_number} is free in {item.place}"
+            f"{' (by its ELD)' if by_eld else ''}, {availability.when_local(item, utcnow())}."
+        )
+        if replaced is not None:
+            reply += f" (Instead of {replaced.place}.)"
+            await self._end_truck_run(replaced.id)
+        await self.bot.send_message(chat, escape(reply + " Looking for loads…"))
+        outcome = await self.flow.start_truck(item.id, dispatcher=person,
+                                              unit_number=truck.unit_number)  # fmt: skip
+        await self.after_run(outcome)
+
+    async def handle_booked_command(self, message: dict[str, Any], text: str) -> None:
+        """`/booked 101 #2 1850`: pick #2 of truck 101's list was booked by phone for
+        $1,850. The load is made from the board's posting; the broker's rate
+        confirmation, when it comes, completes it."""
+        assert self.bot is not None
+        chat = message["chat"]["id"]
+        person = await self._dispatcher(message, "Only dispatchers can book trucks.")
+        if person is None:
+            return
+        found = BOOKED_COMMAND.match(text)
+        if found is None:
+            await self.bot.send_message(chat, escape(BOOKED_USAGE))
+            return
+        unit, n, rate = found["unit"], int(found["n"]), Decimal(found["rate"].replace(",", ""))
+        fleet = await self._fleet()
+        truck = fleet.truck(unit) if fleet else None
+        if truck is None:
+            await self.bot.send_message(
+                chat, escape(f"No truck {unit} in the fleet: /fleet lists them.")
+            )
+            return
+        open_now = await asyncio.to_thread(self.db.open_availabilities, self.tenant)
+        item = next((a for a in open_now if a.truck_id == truck.id), None)
+        extra: dict[str, Any] = {}
+        if item is not None:
+            extra = await asyncio.to_thread(self.db.availability_extra, self.tenant, item.id)
+        listed = extra.get("shortlist")
+        pick = Shortlist.model_validate(listed).pick(n) if listed else None
+        if item is None or pick is None:
+            why = "is not marked free" if item is None else f"has no #{n} on its list"
+            await self.bot.send_message(chat, escape(f"Truck {truck.unit_number} {why}."))
+            return
+        load = await self.flow.book_by_phone(item, pick, rate, by=person)
+        m = pick.match
+        broker = f" ({m.broker_name})" if m.broker_name else ""
+        await self.bot.send_message(chat, escape(
+            f"📞 Truck {truck.unit_number} booked by phone: #{n} {m.lane()}, pickup "
+            f"{m.pickup_date:%m/%d}, ${rate:,.0f}{broker}. The broker's rate confirmation "
+            "completes the load: have it sent to the dispatch mailbox."))  # fmt: skip
+        await self.after_run(await self.flow.start_load(load.id))
+
+    async def handle_which_truck_button(self, callback: dict[str, Any], rest: str) -> None:
+        """“Which truck?” on a rate confirmation nothing matched: a truck, or not ours."""
+        assert self.bot is not None
+        answer = self.bot.answer_callback
+        load_id, _, truck_id = rest.partition(":")
+        person = self.config.dispatcher_by_telegram(callback["from"]["id"])
+        if person is None:
+            await answer(callback["id"], "You are not on the dispatcher list")
+            return
+        load = await self._load(load_id)
+        if load is None or not truck_id:
+            await answer(callback["id"], "Unknown load")
+            return
+        if load.status is not LoadStatus.PARSED or load.truck is not None:
+            await answer(callback["id"], "Settled already")
+            return
+        fleet = await self._fleet()
+        truck = fleet.truck(truck_id) if fleet and truck_id != "none" else None
+        if truck_id != "none" and truck is None:
+            await answer(callback["id"], "That truck left the fleet")
+            return
+        chosen = {"truck_id": truck.id if truck else None, "by": person.name}
+        queued = await asyncio.to_thread(self.db.add_event, self.tenant, load_id, "truck",
+                                         chosen, dedupe_key=f"lt:{load_id}")  # fmt: skip
+        if not queued:
+            await answer(callback["id"], "Already pressed")
+            return
+        said = f"🚛 Truck {truck.unit_number}" if truck else "✖ Not ours"
+        message = callback.get("message") or {}
+        if message:
+            shown = escape(message.get("text") or "")
+            marked = f"{shown}\n\n{escape(said)} ({escape(person.name)})"
+            await self.bot.edit_text(message["chat"]["id"], message["message_id"], marked)
+        await answer(callback["id"], said)
+
+    async def _eld_place(self, truck: Truck) -> str | None:
+        """ "City, ST" where the truck's ELD shows it, or None."""
+        if not truck.eld_vehicle_id:
+            return None
+        providers = self.flow.providers
+        for eld in providers.with_capability(Port.ELD, Capability.ELD_LOCATION):
+            try:
+                at = await eld.get_location(truck.eld_vehicle_id)
+            except PortError as exc:
+                log.warning("ELD position of truck %s: %s", truck.unit_number, exc)
+                continue
+            named = split_city_state(at.description or "")
+            if named and find_city(*named):
+                return f"{named[0]}, {named[1]}"
+            return nearest_place((at.lat, at.lon))
+        return None
+
+    async def _end_truck_run(self, availability_id: str) -> None:
+        """The availability was closed here: its run ends quietly with its next event."""
+        await asyncio.to_thread(
+            self.db.add_event,
+            self.tenant,
+            availability_id,
+            "cancel",
+            {"quiet": True},
+            dedupe_key=f"end:{availability_id}",
+        )
+
+    async def handle_busy_command(self, message: dict[str, Any], text: str) -> None:
+        """`/busy 101`: the truck is not free any more (booked elsewhere, home, broken)."""
+        assert self.bot is not None
+        chat = message["chat"]["id"]
+        person = await self._dispatcher(message, "Only dispatchers can mark trucks busy.")
+        if person is None:
+            return
+        words = text.split()
+        if len(words) != 2:
+            await self.bot.send_message(chat, escape("Usage: /busy <unit>"))
+            return
+        fleet = await self._fleet()
+        truck = fleet.truck(words[1]) if fleet else None
+        if truck is None:
+            await self.bot.send_message(
+                chat, escape(f"No truck {words[1]} in the fleet: /fleet lists them.")
+            )
+            return
+        open_now = await asyncio.to_thread(self.db.open_availabilities, self.tenant)
+        mark = next((a for a in open_now if a.truck_id == truck.id), None)
+        closed = mark and await asyncio.to_thread(
+            self.db.close_availability, self.tenant, mark.id, "cancelled"
+        )
+        if closed:
+            await self._end_truck_run(closed.id)
+        reply = (
+            f"⚪ Truck {truck.unit_number} is no longer free."
+            if closed
+            else f"Truck {truck.unit_number} was not marked free."
+        )
+        await self.bot.send_message(chat, escape(reply))
+
+    async def handle_fleet_command(self, message: dict[str, Any]) -> None:
+        """`/fleet`: the trucks, their drivers and which are free where."""
+        assert self.bot is not None
+        if await self._dispatcher(message, "Only dispatchers can see the fleet.") is None:
+            return
+        fleet = await self._fleet()
+        if fleet is None or not fleet.trucks:
+            await self.bot.send_message(
+                message["chat"]["id"], escape("No trucks in the fleet yet.")
+            )
+            return
+        free = {
+            a.truck_id: a for a in await asyncio.to_thread(self.db.open_availabilities, self.tenant)
+        }
+        now = utcnow()
+        lines = []
+        for carrier in fleet.carriers:
+            lines.append(f"<b>{escape(carrier.name)}</b> (MC {escape(carrier.mc_number or '-')})")
+            for truck in fleet.trucks_of(carrier):
+                driver = fleet.driver_of(truck)
+                who = escape(driver.name) if driver else "no driver"
+                if driver and not driver.telegram_chat_id:
+                    who += " (no Telegram)"
+                mark = free.get(truck.id)
+                where = (
+                    f"🟢 free in {escape(mark.place)}, {availability.when_local(mark, now)}"
+                    if mark
+                    else "⚪ busy"
+                )
+                lines.append(f"  {escape(truck.label())}: {who}; {where}")
+        await self.bot.send_message(message["chat"]["id"], "\n".join(lines))
 
     async def handle_offer_command(
         self, message: dict[str, Any], text: str, update_id: int | None = None
@@ -654,6 +927,12 @@ class Worker:
         if kind == "again":
             await self.handle_decide_again(callback, rest)
             return
+        if kind == "tk":
+            await self.handle_truck_button(callback, rest)
+            return
+        if kind == "lt":
+            await self.handle_which_truck_button(callback, rest)
+            return
         token, _, pressed = rest.partition(":")
         if kind != "ap" or pressed not in ("approve", "reject"):
             await answer(callback["id"], "Unknown button")
@@ -696,6 +975,76 @@ class Worker:
             )  # fmt: skip
         await answer(callback["id"], DECIDED[decision])
         await self.after_run(outcome, resumed=True)
+
+    async def handle_truck_button(self, callback: dict[str, Any], rest: str) -> None:
+        """A shortlist card's buttons: Bid #n, Refresh, Done. Each press is queued once as
+        an event for the truck's run (which refuses presses on an older list)."""
+        assert self.bot is not None
+        answer = self.bot.answer_callback
+        parts = rest.split(":")
+        if len(parts) < 3 or not parts[1].isdigit():
+            await answer(callback["id"], "Unknown button")
+            return
+        av_id, round_, action = parts[0], int(parts[1]), parts[2]
+        person = self.config.dispatcher_by_telegram(callback["from"]["id"])
+        if person is None:
+            await answer(callback["id"], "You are not on the dispatcher list")
+            return
+        item = await asyncio.to_thread(self.db.availability, self.tenant, av_id)
+        if item is None:
+            await answer(callback["id"], "Unknown truck")
+            return
+        if item.status != "open":
+            await answer(callback["id"], f"Truck {item.unit_number} is no longer free")
+            return
+        message = callback.get("message") or {}
+        pressed = message.get("message_id") or callback["id"]
+        payload: dict[str, Any] = {"round": round_, "by": person.name, "pressed": pressed}
+        if action == "bid" and len(parts) == 4 and parts[3].isdigit():
+            kind, payload["n"], said = "pick", int(parts[3]), "✉️ Preparing the bid"
+        elif action == "refresh":
+            kind, said = "refresh", "🔄 Looking again"
+        elif action == "done":
+            kind, said = "cancel", "✖ Done"
+        else:
+            await answer(callback["id"], "Unknown button")
+            return
+        queued = await asyncio.to_thread(
+            self.db.add_event, self.tenant, av_id, kind, payload,
+            dedupe_key=f"tk:{av_id}:{round_}:{':'.join(parts[2:])}",
+        )  # fmt: skip
+        if not queued:
+            await answer(callback["id"], "Already pressed")
+            return
+        if action == "done" and message:
+            shown = escape(message.get("text") or "")
+            await self.bot.edit_text(message["chat"]["id"], message["message_id"],
+                                     f"{shown}\n\n✖ Done by {escape(person.name)}")  # fmt: skip
+        await answer(callback["id"], said)
+
+    async def availability_pass(self, now: datetime | None = None) -> int:
+        """Close trucks marked free too long ago (`truck_dispatch.free_for_hours`) and
+        tell whoever marked them; returns how many."""
+        now = now or utcnow()
+        hours = self.config.truck_dispatch.free_for_hours
+        closed = 0
+        for item in await asyncio.to_thread(self.db.open_availabilities, self.tenant):
+            if max(item.available_from, item.created_at) + timedelta(hours=hours) > now:
+                continue
+            done = await asyncio.to_thread(
+                self.db.close_availability, self.tenant, item.id, "expired"
+            )
+            if done is None:
+                continue
+            closed += 1
+            await self._end_truck_run(item.id)
+            text = (f"⌛ Truck {item.unit_number} was marked free in {item.place} {hours} h "
+                    "ago: the mark expired. /free it again if it is still free.")  # fmt: skip
+            try:
+                await self.notifier.notice(text, to=item.set_by)
+            except Exception:
+                log.exception("could not send the notice: %s", text)
+        return closed
 
     async def handle_decide_again(self, callback: dict[str, Any], load_id: str) -> None:
         """“Decide again” under a deadline reminder: queue the event; the events loop
@@ -747,6 +1096,8 @@ def summary(load: Load, values: dict[str, Any]) -> str:
         parts.append(f"tender {decision}")
     if posting := values.get("posting_summary"):
         parts.append(str(posting))
+    if load.truck is not None:
+        parts.append(f"truck {load.truck.unit_number}")
     if load.carrier is not None:
         parts.append(f"carrier {load.carrier.label()} at ${load.carrier.rate:,.2f}")
     if (negotiation := values.get("negotiation_summary")) and load.carrier is None:
@@ -769,6 +1120,7 @@ async def open_worker(
         rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
         mail_links=db,
         events=db,
+        availabilities=db,
     )
     async with open_flow(
         config,

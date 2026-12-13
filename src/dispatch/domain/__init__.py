@@ -3,6 +3,7 @@
 from dispatch.domain.models import (
     Accessorial,
     Address,
+    Availability,
     BookedCarrier,
     Carrier,
     Direction,
@@ -20,6 +21,7 @@ from dispatch.domain.models import (
     StopType,
     TimeWindow,
     Truck,
+    TruckAssignment,
     VettingReport,
     VettingVerdict,
 )
@@ -36,6 +38,7 @@ from dispatch.domain.status import InvalidTransitionError, LoadStatus, can_trans
 __all__ = [
     "Accessorial",
     "Address",
+    "Availability",
     "BookedCarrier",
     "Carrier",
     "Direction",
@@ -61,6 +64,7 @@ __all__ = [
     "StopType",
     "TimeWindow",
     "Truck",
+    "TruckAssignment",
     "VettingReport",
     "VettingVerdict",
     "can_transition",

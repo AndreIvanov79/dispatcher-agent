@@ -45,6 +45,16 @@ class EquipmentType(StrEnum):
     OTHER = "OT"
 
 
+EQUIPMENT_LABELS = {
+    EquipmentType.VAN: "Dry van",
+    EquipmentType.REEFER: "Reefer",
+    EquipmentType.FLATBED: "Flatbed",
+    EquipmentType.STEP_DECK: "Step deck",
+    EquipmentType.POWER_ONLY: "Power only",
+    EquipmentType.OTHER: "Other equipment",
+}
+
+
 class StopType(StrEnum):
     PICKUP = "pickup"
     DELIVERY = "delivery"
@@ -170,6 +180,7 @@ class Load(_Model):
     postings: list[LoadPosting] = Field(default_factory=list)
     offers: list[Offer] = Field(default_factory=list)
     carrier: BookedCarrier | None = None  # set when a carrier is booked
+    truck: TruckAssignment | None = None  # direction carrier: whose truck hauls it
     documents: list[DocumentRef] = Field(default_factory=list)
     low_confidence_fields: list[str] = Field(default_factory=list)
     notes: str | None = None
@@ -235,6 +246,15 @@ class Truck(_Model):
     equipment_length_ft: int | None = None
     home_base: Address | None = None
     eld_vehicle_id: str | None = None
+    carrier_id: str | None = None  # the client carrier it runs for (dispatch service)
+    driver_id: str | None = None
+    max_deadhead_miles: int | None = None  # its own limits; None: the tenant's
+    min_rpm: float | None = None
+    avoid_states: list[str] = Field(default_factory=list)
+
+    def label(self) -> str:
+        length = f"{self.equipment_length_ft}' " if self.equipment_length_ft else ""
+        return f"truck {self.unit_number} ({length}{EQUIPMENT_LABELS[self.equipment]})"
 
 
 class Driver(_Model):
@@ -244,6 +264,26 @@ class Driver(_Model):
     phone: str | None = None
     telegram_chat_id: str | None = None
     eld_driver_id: str | None = None
+
+
+AvailabilityStatus = Literal["open", "booked", "cancelled", "expired"]
+
+
+class Availability(_Model):
+    """A truck marked free (`/free`): where, from when, and who said so. One open at a
+    time per truck; it closes when the truck is booked, marked busy or free again."""
+
+    id: str = Field(default_factory=lambda: new_id("av"))
+    tenant_id: str
+    truck_id: str
+    unit_number: str
+    place: str  # "City, ST"
+    available_from: AwareDatetime
+    set_by: str | None = None  # the dispatcher: the truck's cards go to them
+    status: AvailabilityStatus = "open"
+    load_id: str | None = None  # the load it was booked with
+    created_at: AwareDatetime = Field(default_factory=utcnow)
+    closed_at: AwareDatetime | None = None
 
 
 class LoadPosting(_Model):
@@ -285,11 +325,23 @@ class Offer(_Model):
         return known or self.party_name
 
 
-# Load references LoadPosting, Offer and BookedCarrier, which are declared after it.
-class BookedCarrier(_Model):
-    """Who hauls the load and for what: a snapshot of the offer taken."""
+class TruckAssignment(_Model):
+    """The truck of ours that hauls a load (direction carrier), with its driver and the
+    client carrier it belongs to. Names and chat ids stay in the fleet, not here."""
 
-    offer_id: str
+    truck_id: str
+    unit_number: str
+    driver_id: str | None = None
+    carrier_mc: str | None = None  # the client carrier, by MC number
+    availability_id: str | None = None  # the `/free` it was booked from
+
+
+# Load references LoadPosting, Offer, BookedCarrier and TruckAssignment, declared after it.
+class BookedCarrier(_Model):
+    """Who hauls the load and for what: a snapshot of the offer taken (brokered), or of
+    our client carrier whose truck hauls it (direction carrier: no offer)."""
+
+    offer_id: str | None = None
     name: str
     mc_number: str | None = None
     dot_number: str | None = None

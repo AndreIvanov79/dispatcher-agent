@@ -4,6 +4,9 @@ the per-load graph (`lifecycle_graph.py`).
     intake ─(carries a load)→ extract → assign → documents → notify
            │                    → (brokered tender?) → handoff → END
            │                       ⇒ the load's own run starts on `tenant:load:<id>`
+           │            ⇒ (a broker's rate confirmation for our trucks: `truck` books one
+           │               first, see `ratecon.py`; its load's run asks when none matched)
+           ├─(answers our bid)→ rate con: extract …  other: bid_reply → END
            ├─(carrier)→ offer ─(kept on a load)→ END  ⇒ an `offer` event for its run
            │                  └─(no load, no price)→ notice → END
            ├─(update)→ notice → END
@@ -24,6 +27,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, TypedDict
 
 from anthropic import AsyncAnthropic
@@ -35,8 +39,9 @@ from langgraph.types import Command
 
 from dispatch import offers
 from dispatch.config import AgentRuntime, TenantConfig
+from dispatch.domain import Availability, Load, LoadStatus
 from dispatch.extraction import ExtractedLoad
-from dispatch.flows import inbound, tender
+from dispatch.flows import inbound, ratecon, tender
 from dispatch.flows.agent_steps import AgentSteps, ModelFactory
 from dispatch.flows.base import ApprovalRequest, Decision, RunOutcome
 from dispatch.flows.inbound import InboundServices
@@ -48,6 +53,13 @@ from dispatch.flows.lifecycle_graph import (
     load_thread_id,
 )
 from dispatch.flows.structured import structured_call
+from dispatch.flows.truck_graph import (
+    TRUCK_VALUES,
+    build_truck_run,
+    is_truck_subject,
+    is_truck_thread,
+    truck_thread_id,
+)
 from dispatch.infra.audit import AuditSink, MemoryAuditLog
 from dispatch.infra.checkpointer import open_checkpointer
 from dispatch.infra.idempotency import IdempotencyStore, MemoryIdempotencyStore, Outbox
@@ -64,6 +76,7 @@ from dispatch.runtime_langchain.extraction import StructuredOutputError
 from dispatch.runtime_langchain.middleware import approval_description
 from dispatch.runtime_langchain.models import build_chat_model
 from dispatch.tools import Tool, build_tools
+from dispatch.truck_dispatch import Candidate
 
 __all__ = ["ModelFactory", "TenderFlow", "open_flow"]
 
@@ -90,6 +103,9 @@ VALUES = (
     "offer_note",
     "answers",
     "rate_con_signed",
+    "bid_for",
+    "truck",
+    "truck_how",
 )
 # Errors that end a run as "failed" instead of crashing the caller.
 RUN_FAILURES = (
@@ -117,6 +133,9 @@ class TenderState(TypedDict, total=False):
     offer_note: str | None  # why a carrier's email left no offer
     answers: str | None  # the purpose of our mail it answers (mail_links)
     rate_con_signed: bool | None  # the booked carrier sent the rate confirmation back
+    bid_for: str | None  # an answer to our bid: the truck marked free it was for (av_ id)
+    truck: str | None  # a rate confirmation for our trucks: the unit it booked
+    truck_how: str | None  # how that truck was found
 
 
 def _run_config(thread_id: str) -> Any:
@@ -208,7 +227,10 @@ class TenderFlow:
             idempotency=self.idempotency,
         )
         self.graph = self._build_graph(checkpointer)
-        self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer, self._alert)
+        self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer, self._alert,
+                                         services=self.services, outbox=self.outbox)  # fmt: skip
+        self.trucks = build_truck_run(self.ctx, self.services, self.outbox, self.audit,
+                                      checkpointer)  # fmt: skip
 
     async def _alert(self, load_id: str, key: str, text: str) -> None:
         """A notice to the load's dispatcher, said once per key."""
@@ -271,7 +293,11 @@ class TenderFlow:
 
         async def intake(state: TenderState) -> TenderState:
             msg = email_of(state)
-            if link := await inbound.mail_link(ctx, services, msg):
+            link = await inbound.mail_link(ctx, services, msg)
+            if link and is_truck_subject(link.load_id):  # a broker answers our bid
+                values = await inbound.classify(msg, llm_triage, ctx.ocr_source)
+                return TenderState(**values, bid_for=link.load_id, answers=link.purpose)  # type: ignore[typeddict-item]
+            if link:
                 return {"category": MailCategory.CARRIER_MESSAGE.value, "intake_source": "thread",
                         "triage_reason": "an answer to our mail about the load",
                         "load_id": link.load_id, "answers": link.purpose}  # fmt: skip
@@ -280,6 +306,8 @@ class TenderFlow:
 
         def after_intake(state: TenderState) -> str:
             category = MailCategory(state.get("category") or "other")
+            if state.get("bid_for"):
+                return "extract" if category is MailCategory.RATE_CONFIRMATION else "bid_reply"
             if category in LOAD_CATEGORIES:
                 return "extract"
             if category is MailCategory.CARRIER_MESSAGE:
@@ -310,8 +338,25 @@ class TenderFlow:
             values = await tender.extract(ctx, email_of(state), llm_extract)
             return TenderState(**values)  # type: ignore[typeddict-item]
 
-        def after_extract_step(state: TenderState) -> str:
-            return "repeat" if state.get("repeat_changes") is not None else "assign"
+        async def bid_reply(state: TenderState) -> TenderState:
+            await ratecon.bid_reply(ctx, services, self.idempotency, email_of(state),
+                                    state.get("bid_for") or "", state.get("answers") or "",
+                                    state.get("triage_reason"))  # fmt: skip
+            return {}
+
+        async def after_extract_step(state: TenderState) -> str:
+            if state.get("repeat_changes") is not None:
+                return "repeat"
+            load = await ctx.providers.storage.get(state["load_id"] or "")
+            fleet = await ratecon.fleet_of(ctx)
+            ours = ratecon.for_trucks(load, state.get("document_type"), fleet)
+            return "truck" if ours else "assign"
+
+        async def truck(state: TenderState) -> TenderState:
+            values = await ratecon.take(ctx, services, self.audit, await ratecon.fleet_of(ctx),
+                                        email_of(state), state["load_id"] or "",
+                                        state.get("bid_for"))  # fmt: skip
+            return TenderState(**values)  # type: ignore[typeddict-item]
 
         async def repeat(state: TenderState) -> TenderState:
             await inbound.repeat(
@@ -330,7 +375,10 @@ class TenderFlow:
             return TenderState(**values)  # type: ignore[typeddict-item]
 
         async def documents(state: TenderState) -> TenderState:
-            await inbound.store_documents(ctx, services, email_of(state), state["load_id"] or "")
+            kind = state.get("document_type")
+            await inbound.store_documents(ctx, services, email_of(state), state["load_id"] or "",
+                                          pdf_kind=kind if kind == "rate_confirmation"
+                                          else "tender")  # fmt: skip
             return {}
 
         async def notify(state: TenderState) -> TenderState:
@@ -339,7 +387,15 @@ class TenderFlow:
             return {}
 
         async def after_notify(state: TenderState) -> str:
-            return "handoff" if await tender.is_open_tender(ctx, state["load_id"] or "") else END
+            load_id = state["load_id"] or ""
+            if await tender.is_open_tender(ctx, load_id):
+                return "handoff"
+            load = await ctx.providers.storage.get(load_id)
+            fleet = await ratecon.fleet_of(ctx)
+            open_ = load.status in (LoadStatus.PARSED, LoadStatus.BOOKED)
+            if open_ and ratecon.for_trucks(load, state.get("document_type"), fleet):
+                return "handoff"  # a rate confirmation for our trucks: its run books or asks
+            return END
 
         async def handoff(state: TenderState) -> TenderState:
             return {"load_thread": load_thread_id(self.config.tenant_id, state["load_id"] or "")}
@@ -348,13 +404,17 @@ class TenderFlow:
         for name, node in (("intake", intake), ("notice", notice), ("extract", extract),
                            ("assign", assign), ("documents", documents), ("notify", notify),
                            ("handoff", handoff), ("repeat", repeat),
-                           ("offer", offer)):  # fmt: skip
+                           ("offer", offer), ("bid_reply", bid_reply),
+                           ("truck", truck)):  # fmt: skip
             graph.add_node(name, node)
         graph.add_edge(START, "intake")
-        graph.add_conditional_edges("intake", after_intake, ["extract", "offer", "notice", END])
+        graph.add_conditional_edges("intake", after_intake,
+                                    ["extract", "offer", "notice", "bid_reply", END])  # fmt: skip
+        graph.add_edge("bid_reply", END)
         graph.add_conditional_edges("offer", after_offer, ["notice", END])
         graph.add_edge("notice", END)
-        graph.add_conditional_edges("extract", after_extract_step, ["assign", "repeat"])
+        graph.add_conditional_edges("extract", after_extract_step, ["assign", "repeat", "truck"])
+        graph.add_edge("truck", "assign")
         graph.add_edge("repeat", END)
         graph.add_edge("assign", "documents")
         graph.add_edge("documents", "notify")
@@ -394,13 +454,48 @@ class TenderFlow:
             return await self._invoke(target, None)
         return self._outcome(target, snapshot.values, list(snapshot.interrupts))
 
+    async def start_truck(
+        self, availability_id: str, *, dispatcher: str | None, unit_number: str
+    ) -> RunOutcome:
+        """Start the run of a truck marked free, at most once (like `start_load`)."""
+        target = self._subject(availability_id)
+        snapshot = await self.trucks.aget_state(_run_config(target.thread_id))
+        if not snapshot.values:
+            start = {"availability_id": availability_id, "dispatcher": dispatcher,
+                     "unit_number": unit_number}  # fmt: skip
+            return await self._invoke(target, start)
+        if _stopped(snapshot):
+            return await self._invoke(target, None)
+        return self._outcome(target, snapshot.values, list(snapshot.interrupts))
+
+    async def book_by_phone(
+        self, item: Availability, pick: Candidate, rate: Decimal, *, by: str
+    ) -> Load:
+        """A pick of a truck's list booked by phone: a load from the board's posting,
+        booked for the truck (its rate confirmation completes it later)."""
+        load = ratecon.phone_load(self.config.tenant_id, pick.match, rate, dispatcher=item.set_by)
+        stored = await self.providers.storage.upsert(load)
+        fleet = await ratecon.fleet_of(self.ctx)
+        truck = fleet.truck(item.truck_id)
+        if truck is None:
+            raise ValueError(f"truck {item.unit_number} is not in the fleet")
+        found = ratecon.TruckFound(truck, f"booked by phone ({by})", item)
+        return await ratecon.book_truck(
+            self.ctx, self.services, self.audit, fleet, stored.id, found
+        )
+
+    def thread_for(self, subject: str) -> str:
+        """The thread of the run an event about `subject` goes to: a load's or a truck's."""
+        return self._subject(subject).thread_id
+
     async def deliver(
         self, load_id: str, kind: str, payload: Mapping[str, Any] | None = None
     ) -> RunOutcome | None:
-        """Hand an event to the load's run. None when the run is not waiting for this
-        kind (yet, or any more): the caller keeps or drops the event."""
-        target = self._load(load_id)
-        snapshot = await self.lifecycle.aget_state(_run_config(target.thread_id))
+        """Hand an event to the run of a load (or of a truck marked free: `av_` ids).
+        None when the run is not waiting for this kind (yet, or any more): the caller
+        keeps or drops the event."""
+        target = self._subject(load_id)
+        snapshot = await target.graph.aget_state(_run_config(target.thread_id))
         wait = next(
             (
                 item
@@ -457,9 +552,17 @@ class TenderFlow:
         thread = load_thread_id(self.config.tenant_id, load_id)
         return _Target(self.lifecycle, thread, LOAD_VALUES, carried or {})
 
+    def _subject(self, subject: str) -> _Target:
+        if is_truck_subject(subject):
+            thread = truck_thread_id(self.config.tenant_id, subject)
+            return _Target(self.trucks, thread, TRUCK_VALUES, {})
+        return self._load(subject)
+
     async def _target(self, thread_id: str) -> _Target:
         if is_load_thread(thread_id):
             return _Target(self.lifecycle, thread_id, LOAD_VALUES, {})
+        if is_truck_thread(thread_id):
+            return _Target(self.trucks, thread_id, TRUCK_VALUES, {})
         snapshot = await self.graph.aget_state(_run_config(thread_id))
         values = snapshot.values or {}
         if values.get("load_thread") and values.get("load_id"):
@@ -527,6 +630,7 @@ class TenderFlow:
                     self.config.policies, item.value["name"], item.value["args"]
                 ),
                 allowed_decisions=self._allowed(item.value),
+                card=item.value.get("card"),
             )
             for item in interrupts
             if not is_wait(item.value)

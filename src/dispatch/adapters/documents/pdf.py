@@ -186,7 +186,8 @@ def render_rate_con(load: Load, *, company: dict[str, Any] | None = None) -> byt
     if carrier is None:
         raise ValueError(f"load {load.id} has no booked carrier")
     company = company or {}
-    pdf = _Sheet(f"{load.id} - rate confirmation for offer {carrier.offer_id} - "
+    offer = f" for offer {carrier.offer_id}" if carrier.offer_id else ""
+    pdf = _Sheet(f"{load.id} - rate confirmation{offer} - "
                  f"generated {utcnow():%Y-%m-%d %H:%M} UTC")  # fmt: skip
     _header(pdf, company, "RATE CONFIRMATION")
 

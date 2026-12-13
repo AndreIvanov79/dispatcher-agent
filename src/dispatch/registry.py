@@ -12,10 +12,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from dispatch.fleet import fleet_source
 from dispatch.ports.base import Capability, CapabilityNotSupportedError, Port
 
 if TYPE_CHECKING:
     from dispatch.config import ProviderConfig, TenantConfig
+    from dispatch.ports.fleet import FleetSource
     from dispatch.ports.storage import LoadRepository
 
 T = TypeVar("T")
@@ -68,6 +70,7 @@ class Providers:
     tenant_id: str
     storage: LoadRepository
     by_port: dict[Port, list[Any]] = field(default_factory=dict)
+    fleet: FleetSource | None = None  # the trucks we dispatch (direction carrier)
 
     def all(self, port: Port) -> list[Any]:
         return list(self.by_port.get(port, []))
@@ -98,4 +101,5 @@ def build_providers(config: TenantConfig) -> Providers:
         port: [create_adapter(port, pc, tenant_id=tenant) for pc in configs]
         for port, configs in config.providers.items()
     }
-    return Providers(tenant_id=config.tenant_id, storage=storage, by_port=by_port)
+    fleet = fleet_source(config, storage)
+    return Providers(tenant_id=config.tenant_id, storage=storage, by_port=by_port, fleet=fleet)

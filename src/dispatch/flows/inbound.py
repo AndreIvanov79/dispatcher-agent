@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from dispatch import offers
 from dispatch.adapters.documents.pdf import PdfDocuments
+from dispatch.availability import Availabilities, MemoryAvailabilities
 from dispatch.config import OcrSettings
-from dispatch.domain import DocumentRef, Load, LoadStatus, Offer
+from dispatch.domain import Direction, DocumentRef, Load, LoadStatus, Offer
 from dispatch.extraction.attachments import ModelInput, model_input, reads_images
 from dispatch.flows.tender import TenderContext
 from dispatch.infra.document_store import LocalDocumentStore
@@ -101,6 +102,7 @@ class InboundServices:
     renderer: DocumentRenderer | None = None  # default: the built-in PDF renderer
     mail_links: MailLinks = field(default_factory=MemoryMailLinks)
     events: LoadEvents = field(default_factory=MemoryEvents)
+    availabilities: Availabilities = field(default_factory=MemoryAvailabilities)
 
 
 def renderer_for(ctx: TenderContext, services: InboundServices) -> DocumentRenderer:
@@ -156,23 +158,30 @@ async def store_documents(
     load_id: str,
     *,
     refresh: bool = False,
+    sheet: bool = True,
+    pdf_kind: str = "tender",
 ) -> None:
     """Keep the email's attachments and a fresh load sheet with the load. A load that
-    already has a sheet gets a new one only with `refresh` (its data changed)."""
+    already has a sheet gets a new one only with `refresh` (its data changed); with
+    `sheet=False` only the attachments are kept."""
     store = services.document_store
     repo = ctx.providers.storage
     load = await repo.get(load_id)
-    if store is None or (not refresh and any(d.kind == "load_sheet" for d in load.documents)):
+    has_sheet = any(d.kind == "load_sheet" for d in load.documents)
+    if store is None or (sheet and not refresh and has_sheet):
         return
     tenant = ctx.config.tenant_id
     refs = []
     for a in msg.attachments:
-        kind = "tender" if a.mime_type == "application/pdf" else "attachment"
+        kind = pdf_kind if a.mime_type == "application/pdf" else "attachment"
         refs.append(await store.put(tenant, load_id, kind=kind, filename=a.filename,
                                     mime_type=a.mime_type, content=a.content))  # fmt: skip
-    sheet = await renderer_for(ctx, services).render("load_sheet", load)
-    refs.append(await store.put(tenant, load_id, kind="load_sheet", filename=sheet.filename,
-                                mime_type=sheet.mime_type, content=sheet.content))  # fmt: skip
+    if sheet:
+        made = await renderer_for(ctx, services).render("load_sheet", load)
+        refs.append(await store.put(tenant, load_id, kind="load_sheet", filename=made.filename,
+                                    mime_type=made.mime_type, content=made.content))  # fmt: skip
+    if not refs:
+        return
     await repo.upsert(
         load.model_copy(update={"documents": [*load.documents, *refs]}),
         expected_version=load.version,
@@ -227,13 +236,18 @@ async def repeat(
         text = f"♻️ Load {name} updated from a new email: " + "; ".join(changes)
     else:
         status = load.status.value.replace("_", " ")
+        other = "broker" if load.direction is Direction.CARRIER else "shipper"
         text = (f"♻️ New email about load {name} ({status}) differs: " + "; ".join(changes)
-                + ".\nThe load was not changed: settle it with the shipper.")  # fmt: skip
+                + f".\nThe load was not changed: settle it with the {other}.")  # fmt: skip
     await services.notifier.notice(text, load)
+    carrier = load.direction is Direction.CARRIER  # a broker's rate con: kept all the same
+    pdf = "rate_confirmation" if carrier else "tender"
     if updated and changes:
-        await store_documents(ctx, services, msg, load_id, refresh=True)
+        await store_documents(ctx, services, msg, load_id, refresh=True, pdf_kind=pdf)
         load = await repo.get(load_id)
         await services.notifier.new_load(load, await _latest_sheet(services, load), "updated")
+    elif carrier:
+        await store_documents(ctx, services, msg, load_id, sheet=False, pdf_kind=pdf)
     idempotency.put(key, "sent")
 
 

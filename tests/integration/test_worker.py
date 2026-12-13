@@ -31,7 +31,7 @@ from dispatch.ports.mail import Attachment, MailMessage, OutgoingMail
 from dispatch.ports.storage import LoadQuery
 from dispatch.runtime_langchain.scripted import offline_model_factory, scripted_model
 from dispatch.worker import OFFSET_COUNTER, START_COUNTER, Worker
-from tests.conftest import fixture_text, make_config, make_email
+from tests.conftest import DRIVER_MIKE, FLEET, fixture_text, make_config, make_email
 from tests.telegram_fake import TOKEN, FakeTelegram
 
 ANNA, BORIS, STRANGER = 1001, 1002, 9999
@@ -65,6 +65,7 @@ async def make_world(
         rotation=lambda tenant, size: db.next_in_rotation(tenant, "dispatchers", size),
         mail_links=db,
         events=db,
+        availabilities=db,
     )
     mailbox = MockMailbox(messages=[make_email(fixture_text("tender_starred_anon.txt"))])
     async with open_flow(
@@ -1043,3 +1044,81 @@ async def test_with_a_label_answers_to_our_mail_are_read_without_it(world: World
     assert await world.worker.events_pass() == 1
     card = approve_last_card(world)
     assert "Book Mock Carrier 3456 LLC (MC 123456) on load 30100001 for $805.00?" in card["text"]
+
+
+async def replies(world: World, *messages: tuple[int, str]) -> list[str]:
+    """What the bot answers to these messages, in order."""
+    before = len(world.telegram.sent("sendMessage"))
+    for user, text in messages:
+        world.telegram.say(user, text)
+    await world.worker.poll_telegram_once()
+    return [m["text"] for m in world.telegram.sent("sendMessage")[before:]]
+
+
+async def test_dispatchers_mark_trucks_free_and_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with make_world(tmp_path, monkeypatch, fleet=FLEET) as world:
+        said = await replies(
+            world,
+            (ANNA, "/free 101 Savannah, GA"),
+            (BORIS, "/free #101 Macon GA 12/31 08:00"),
+            (ANNA, "/free 102 Atlanta, GA"),
+        )
+        free, again, other = (t for t in said if t.startswith("🟢"))  # and a card each
+        assert free == "🟢 Truck 101 is free in Savannah, GA, now. Looking for loads…"
+        assert "Truck 101 is free in Macon, GA, 12/31 08:00 EST" in again
+        assert "Instead of Savannah, GA" in again
+        marks = world.db.open_availabilities("test")
+        assert [(a.unit_number, a.place, a.set_by) for a in marks] == [
+            ("101", "Macon, GA", "Boris"),
+            ("102", "Atlanta, GA", "Anna"),
+        ]
+        assert "free in Atlanta" in other
+        busy, not_free = await replies(world, (ANNA, "/busy 101"), (ANNA, "/busy 101"))
+        assert busy == "⚪ Truck 101 is no longer free."
+        assert not_free == "Truck 101 was not marked free."
+        assert [a.unit_number for a in world.db.open_availabilities("test")] == ["102"]
+
+
+async def test_free_answers_mistakes_and_strangers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with make_world(tmp_path, monkeypatch, fleet=FLEET) as world:
+        answers = await replies(
+            world,
+            (ANNA, "/free 999 Savannah, GA"),
+            (ANNA, "/free 101 Atlantis"),
+            (ANNA, "/busy"),
+            (STRANGER, "/free 101 Savannah, GA"),
+            (DRIVER_MIKE, "/busy 101"),
+            (STRANGER, "/fleet"),
+        )
+        assert "No truck 999 in the fleet" in answers[0]
+        assert "City, ST" in answers[1]
+        assert answers[2] == "Usage: /busy &lt;unit&gt;"
+        assert answers[3] == "Only dispatchers can mark trucks free."
+        assert answers[4] == "Only dispatchers can mark trucks busy."
+        assert answers[5] == "Only dispatchers can see the fleet."
+        assert world.db.open_availabilities("test") == []
+
+
+async def test_fleet_lists_trucks_drivers_and_where_they_are_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with make_world(tmp_path, monkeypatch, fleet=FLEET) as world:
+        *_, listing = await replies(world, (ANNA, "/free 101 Savannah, GA"), (ANNA, "/fleet"))
+        assert listing.splitlines() == [
+            "<b>Pine Road Trucking LLC</b> (MC 223344)",
+            "  truck 101 (53' Dry van): Mike; 🟢 free in Savannah, GA, now",
+            "  truck 102 (53' Reefer): Lena; ⚪ busy",
+            "<b>Delta Owner Ops</b> (MC 334455)",
+            "  truck 201 (48' Flatbed): Omar (no Telegram); ⚪ busy",
+        ]
+        assert str(DRIVER_MIKE) not in listing  # chat ids stay out of cards
+
+
+async def test_start_knows_our_drivers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with make_world(tmp_path, monkeypatch, fleet=FLEET) as world:
+        (mike,) = await replies(world, (DRIVER_MIKE, "/start"))
+        assert "You are Mike, truck 101: load instructions come here." in mike
