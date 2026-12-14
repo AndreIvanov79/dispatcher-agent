@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -9,12 +10,15 @@ import pytest
 from pydantic import ValidationError
 
 from dispatch.availability import parse_free, when_local
+from dispatch.cli import _fleet_import, _fleet_show
 from dispatch.config import FleetSettings, TenantConfig, carriers_from_env, drivers_from_env
 from dispatch.domain import Availability
 from dispatch.fleet import ConfigFleet, fleet_source
 from dispatch.geo.places import locate, nearest_place
 from dispatch.registry import build_providers
+from dispatch.settings import Settings
 from tests.conftest import DRIVER_MIKE, FLEET, make_config
+from tests.sheets_fake import FakeWorksheet
 
 EXAMPLE = Path("config/tenant.example.yaml")
 YAML_FLEET = """
@@ -124,10 +128,41 @@ async def test_a_carrier_without_a_name_in_env_goes_by_its_mc() -> None:
 
 
 def test_the_providers_carry_the_fleet_and_storage_must_keep_one() -> None:
-    assert build_providers(make_config(fleet=FLEET)).fleet is not None
+    assert isinstance(build_providers(make_config(fleet=FLEET)).fleet, ConfigFleet)
     config = make_config(fleet={**FLEET, "source": "storage"})
+    memory = build_providers(make_config()).storage
+    assert fleet_source(config, memory) is memory
+    sheet = {"provider": "gsheets", "options": {"sheet": FakeWorksheet(), "retry_delays": ()}}
+    sheets = build_providers(make_config(storage=sheet)).storage
     with pytest.raises(ValueError, match="keeps no fleet"):
-        fleet_source(config, build_providers(make_config()).storage)
+        fleet_source(config, sheets)
+
+
+async def test_the_cli_imports_the_config_fleet_and_shows_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sqlite = {"provider": "sqlite", "options": {"path": str(tmp_path / "loads.sqlite")}}
+    config = make_config(storage=sqlite, fleet=FLEET)
+    args, settings = argparse.Namespace(), Settings()
+    await _fleet_import(args, settings, config)
+    assert capsys.readouterr().out.splitlines() == [
+        "saved to the sqlite storage: 2 client carriers, 3 trucks, 3 drivers",
+        "the worker reads it with DISPATCH_FLEET_SOURCE=storage in .env",
+    ]
+    stored = make_config(storage=sqlite, fleet={"source": "storage"})  # no trucks in the YAML
+    await _fleet_show(args, settings, stored)
+    shown = capsys.readouterr().out
+    assert shown.splitlines() == [
+        "fleet from the main database (DISPATCH_FLEET_SOURCE=storage):",
+        "Pine Road Trucking LLC (MC 223344)",
+        "  truck 101 (53' Dry van): Mike, home Savannah, GA",
+        "  truck 102 (53' Reefer): Lena, home Atlanta, GA",
+        "Delta Owner Ops (MC 334455)",
+        "  truck 201 (48' Flatbed): Omar (no Telegram)",
+    ]
+    assert str(DRIVER_MIKE) not in shown  # Telegram ids stay out
+    with pytest.raises(SystemExit, match=r"no fleet\.trucks to import"):
+        await _fleet_import(args, settings, stored)
 
 
 NOW = datetime(2026, 12, 12, 15, 0, tzinfo=UTC)

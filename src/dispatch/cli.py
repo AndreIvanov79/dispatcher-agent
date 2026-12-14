@@ -11,6 +11,8 @@
         --scan new | recent [--days 7]       #   new mail only, or the last days + check
     dispatch-spike telegram me               # check the bot token
     dispatch-spike telegram ids              # who wrote to the bot: lines for .env
+    dispatch-spike fleet show                # the trucks we dispatch, as the worker sees them
+    dispatch-spike fleet import              # copy the config's fleet into the main database
     dispatch-spike eval extraction|intake    # accuracy on the golden set (paid calls)
     dispatch-spike eval negotiation          # the negotiation agent vs the rules (paid runs)
     dispatch-spike eval negotiation --recorded   # how it did on live loads (no calls)
@@ -289,6 +291,36 @@ async def _telegram_ids(args: argparse.Namespace, settings: Settings, config: Te
         print(f"  TELEGRAM_GROUP_CHAT_ID={chat_id}   # {title}")
 
 
+def _storage(config: TenantConfig) -> Any:
+    return create_adapter(Port.STORAGE, config.storage, tenant_id=config.tenant_id)
+
+
+async def _fleet_show(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.fleet import fleet_lines, fleet_source
+
+    fleet = await fleet_source(config, _storage(config)).fleet()
+    source = {"config": "the tenant config and .env", "storage": "the main database"}
+    print(f"fleet from {source[config.fleet.source]} (DISPATCH_FLEET_SOURCE="
+          f"{config.fleet.source}):")  # fmt: skip
+    for line in fleet_lines(fleet) or ["  no trucks"]:
+        print(line)
+
+
+async def _fleet_import(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
+    from dispatch.fleet import fleet_store, import_fleet
+
+    store = fleet_store(_storage(config))
+    if store is None:
+        sys.exit(f"the {config.storage.provider} storage keeps no fleet")
+    if not config.fleet.trucks:
+        sys.exit("the tenant config has no fleet.trucks to import")
+    saved = await import_fleet(config, store)
+    print(f"saved to the {config.storage.provider} storage: {saved['carrier']} client carriers, "
+          f"{saved['truck']} trucks, {saved['driver']} drivers")  # fmt: skip
+    if config.fleet.source != "storage":
+        print("the worker reads it with DISPATCH_FLEET_SOURCE=storage in .env")
+
+
 async def _eval(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
     from dispatch.evals import (
         eval_extraction,
@@ -376,6 +408,15 @@ def main(argv: list[str] | None = None) -> None:
     telegram_sub.add_parser("me", help="check the bot token (getMe)")
     telegram_sub.add_parser("ids", help="who wrote to the bot: lines for .env")
 
+    fleet = sub.add_parser("fleet", help="the trucks we dispatch (direction carrier)")
+    fleet_sub = fleet.add_subparsers(dest="fleet_command", required=True)
+    fleet_sub.add_parser("show", help="the fleet as the worker sees it (DISPATCH_FLEET_SOURCE)")
+    fleet_sub.add_parser(
+        "import",
+        help="copy the config's fleet (tenant YAML, CARRIERS and DRIVERS in .env) into the "
+        "main database, for DISPATCH_FLEET_SOURCE=storage",
+    )
+
     evals = sub.add_parser("eval", help="model accuracy: golden set, negotiation vs the rules")
     evals.add_argument("what", choices=["extraction", "intake", "negotiation"])
     evals.add_argument("--offline", action="store_true", help="scripted models, no API calls")
@@ -394,7 +435,7 @@ def main(argv: list[str] | None = None) -> None:
     settings = Settings()
     config = _with_inbox_flags(args, TenantConfig.from_yaml(settings.resolved_tenant_config()))
     command = args.command
-    if command in ("mail", "telegram"):
+    if command in ("mail", "telegram", "fleet"):
         command = f"{command} {getattr(args, f'{command}_command')}"
     handler = {
         "run": _run,
@@ -406,6 +447,8 @@ def main(argv: list[str] | None = None) -> None:
         "worker": _worker,
         "telegram me": _telegram_me,
         "telegram ids": _telegram_ids,
+        "fleet show": _fleet_show,
+        "fleet import": _fleet_import,
         "eval": _eval,
     }[command]
     try:

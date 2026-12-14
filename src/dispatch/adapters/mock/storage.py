@@ -6,6 +6,7 @@ from dispatch.adapters.mock._base import CallRecorder
 from dispatch.domain import Carrier, Load
 from dispatch.domain.models import utcnow
 from dispatch.ports.base import Capability, ConflictError, NotFoundError, Port
+from dispatch.ports.fleet import Fleet, FleetKind, FleetRecord, fleet_from, fleet_key
 from dispatch.ports.storage import LoadQuery
 from dispatch.registry import register
 
@@ -24,6 +25,7 @@ class InMemoryLoadRepository(CallRecorder):
         self.tenant_id = tenant_id
         self._loads: dict[str, Load] = {}
         self._carriers: dict[str, Carrier] = {}
+        self._fleet: dict[tuple[FleetKind, str], FleetRecord] = {}
 
     async def get(self, load_id: str) -> Load:
         self._record("get", load_id=load_id)
@@ -84,3 +86,24 @@ class InMemoryLoadRepository(CallRecorder):
             if number and (found := next((c for c in mine if getattr(c, field) == number), None)):
                 return found.model_copy(deep=True)
         return None
+
+    # --- the fleet (DISPATCH_FLEET_SOURCE=storage) ----------------------------------------
+
+    async def fleet(self) -> Fleet:
+        self._record("fleet")
+        return fleet_from(r.model_copy(deep=True) for r in self._fleet.values())
+
+    async def save_fleet_record(self, record: FleetRecord) -> FleetRecord:
+        kind, key = fleet_key(record)
+        self._record("save_fleet_record", kind=kind, record_id=record.id)
+        if self.tenant_id is not None and record.tenant_id != self.tenant_id:
+            raise ValueError(f"{kind} belongs to tenant {record.tenant_id!r}")
+        for (other_kind, other_id), other in self._fleet.items():
+            if other_kind == kind and other_id != record.id and fleet_key(other)[1] == key:
+                raise ConflictError(f"{kind} {key} is in the fleet already ({other_id})")
+        self._fleet[(kind, record.id)] = record.model_copy(deep=True)
+        return record.model_copy(deep=True)
+
+    async def remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        self._record("remove_fleet_record", kind=kind, record_id=record_id)
+        return self._fleet.pop((kind, record_id), None) is not None

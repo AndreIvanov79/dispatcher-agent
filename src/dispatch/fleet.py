@@ -3,17 +3,20 @@
 `config`: carriers and trucks from the tenant YAML, which holds no people; client
 names (CARRIERS) and drivers (DRIVERS) from .env. Ids are derived from MC and unit
 numbers, so they stay the same across restarts.
-`storage`: the main database keeps the fleet (dispatchers edit it there).
+`storage`: the main database keeps the fleet. `dispatch-spike fleet import` copies the
+config's fleet into it, with the same ids, so loads booked before the switch keep their
+trucks.
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from dispatch.config import TenantConfig
 from dispatch.domain import Address, Carrier, Driver, Truck
 from dispatch.geo.places import split_city_state
-from dispatch.ports.fleet import Fleet, FleetSource
+from dispatch.ports.fleet import Fleet, FleetRecord, FleetSource, FleetStore, fleet_key
 from dispatch.ports.storage import LoadRepository
 
 
@@ -81,13 +84,53 @@ class ConfigFleet:
         return self._fleet
 
 
+def fleet_store(storage: LoadRepository) -> FleetStore | None:
+    """The main storage, if it keeps a fleet."""
+    if hasattr(storage, "fleet") and hasattr(storage, "save_fleet_record"):
+        return storage  # type: ignore[return-value]
+    return None
+
+
 def fleet_source(config: TenantConfig, storage: LoadRepository) -> FleetSource:
     """The fleet as DISPATCH_FLEET_SOURCE says."""
     if config.fleet.source == "config":
         return ConfigFleet(config)
-    if hasattr(storage, "fleet"):
-        return storage  # type: ignore[return-value]
+    store = fleet_store(storage)
+    if store is not None:
+        return store
     raise ValueError(
         f"DISPATCH_FLEET_SOURCE=storage, but the {type(storage).__name__} storage keeps no "
         "fleet; use DISPATCH_FLEET_SOURCE=config"
     )
+
+
+async def import_fleet(config: TenantConfig, store: FleetStore) -> Counter[str]:
+    """Copy the config's fleet (the tenant YAML, people from .env) into the main
+    storage. Records keep their ids: saved again they are updated; records the config
+    does not have are left as they are. Returns how many of each kind were saved."""
+    fleet = await ConfigFleet(config).fleet()
+    saved: Counter[str] = Counter()
+    records: list[FleetRecord] = [*fleet.carriers, *fleet.drivers, *fleet.trucks]
+    for record in records:
+        await store.save_fleet_record(record)
+        saved[fleet_key(record)[0]] += 1
+    return saved
+
+
+def fleet_lines(fleet: Fleet) -> list[str]:
+    """The fleet in plain lines (no Telegram ids): client, then its trucks."""
+    lines = []
+    for carrier in fleet.carriers:
+        lines.append(f"{carrier.name} (MC {carrier.mc_number or '-'})")
+        for truck in fleet.trucks_of(carrier):
+            driver = fleet.driver_of(truck)
+            who = driver.name if driver else "no driver"
+            if driver and not driver.telegram_chat_id:
+                who += " (no Telegram)"
+            home = f", home {truck.home_base.short()}" if truck.home_base else ""
+            lines.append(f"  {truck.label()}: {who}{home}")
+    known = {c.id for c in fleet.carriers}
+    if strays := [t for t in fleet.trucks if t.carrier_id not in known]:
+        lines.append("No client carrier:")
+        lines += [f"  {t.label()}" for t in strays]
+    return lines

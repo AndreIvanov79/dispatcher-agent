@@ -5,7 +5,8 @@ database) is the source's business; flows get a snapshot."""
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Iterable
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -41,3 +42,39 @@ class FleetSource(Protocol):
     async def fleet(self) -> Fleet:
         """The fleet as it is now."""
         ...
+
+
+FleetKind = Literal["carrier", "truck", "driver"]
+FleetRecord = Carrier | Truck | Driver
+
+
+def fleet_key(record: FleetRecord) -> tuple[FleetKind, str]:
+    """What must not repeat within a tenant's fleet: a truck's unit number (case
+    ignored), a client carrier's MC number. Drivers only by id."""
+    if isinstance(record, Truck):
+        return "truck", record.unit_number.strip().lstrip("#").casefold()
+    if isinstance(record, Carrier):
+        return "carrier", record.mc_number or record.id
+    return "driver", record.id
+
+
+class FleetStore(FleetSource, Protocol):
+    """A fleet kept in the main storage (DISPATCH_FLEET_SOURCE=storage): read as one
+    snapshot, changed one record at a time. Saving a record whose unit or MC number
+    another record of the tenant has raises `ConflictError`."""
+
+    async def save_fleet_record(self, record: FleetRecord) -> FleetRecord: ...
+
+    async def remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        """Whether there was one."""
+        ...
+
+
+def fleet_from(records: Iterable[FleetRecord]) -> Fleet:
+    """A snapshot of stored records, in the order of their keys (unit, MC)."""
+    ordered = sorted(records, key=fleet_key)
+    return Fleet(
+        carriers=[r for r in ordered if isinstance(r, Carrier)],
+        trucks=[r for r in ordered if isinstance(r, Truck)],
+        drivers=[r for r in ordered if isinstance(r, Driver)],
+    )

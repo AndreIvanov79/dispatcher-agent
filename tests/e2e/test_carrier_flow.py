@@ -4,9 +4,11 @@ A dispatcher marks truck 101 free in Savannah; the code ranks the seeded board's
 the bid on the best one goes to its broker on an approval; the worker restarts; the
 broker's rate confirmation answers the bid and books the truck; the driver gets the
 instructions (forwarded by the dispatcher, or sent by the bot: DISPATCH_DRIVER_MESSAGES)
-and the load is dispatched. As in the brokered run, the outside (mail server, load board,
-Telegram) outlives the restart and everything of ours is opened again from storage. At
-the end nothing outside happened twice and every external action is in the audit log.
+and the load is dispatched. The fleet comes from the config, or from the main database
+it was imported into (DISPATCH_FLEET_SOURCE). As in the brokered run, the outside (mail
+server, load board, Telegram) outlives the restarts and everything of ours is opened
+again from storage. At the end nothing outside happened twice and every external action
+is in the audit log.
 """
 
 from __future__ import annotations
@@ -27,9 +29,9 @@ from langchain_core.language_models import BaseChatModel
 
 from dispatch.adapters.messaging.telegram import TelegramBot
 from dispatch.adapters.mock.mail import MockMailbox
-from dispatch.config import DriverMessages, TenantConfig
+from dispatch.config import DriverMessages, FleetSettings, FleetSourceName, TenantConfig
 from dispatch.domain import Direction, Load, LoadStatus
-from dispatch.fleet import fleet_source
+from dispatch.fleet import ConfigFleet, fleet_source, fleet_store, import_fleet
 from dispatch.flows.inbound import InboundServices
 from dispatch.flows.lifecycle_graph import load_thread_id
 from dispatch.flows.tender_graph import open_flow
@@ -55,7 +57,10 @@ from tests.telegram_fake import TOKEN, FakeTelegram
 NOW = datetime(2026, 12, 12, 15, 0, tzinfo=UTC)  # the board's loads pick up on 12/14
 ANNA, BORIS = 1001, 1002
 BROKER = "loads@quillstone-logistics.example"
-MODES: list[DriverMessages] = ["dispatcher", "driver"]
+# (how the driver gets the instructions, where the fleet is kept)
+CASES: list[tuple[DriverMessages, FleetSourceName]] = [
+    ("dispatcher", "config"), ("driver", "config"), ("dispatcher", "storage"),
+]  # fmt: skip
 POSTGRES_URL = os.environ.get("DISPATCH_TEST_POSTGRES_URL")
 
 
@@ -86,6 +91,7 @@ def outside(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     messages: DriverMessages,
+    fleet: FleetSourceName,
     url: str | None = None,
 ) -> Outside:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
@@ -105,7 +111,8 @@ def outside(
             {"name": "Anna", "telegram_id": ANNA},
             {"name": "Boris", "telegram_id": BORIS},
         ],
-        fleet=FLEET,
+        # kept in the main database: the YAML has no trucks, `fleet import` put them there
+        fleet=FLEET if fleet == "config" else {"source": "storage"},
         truck_dispatch={"driver_messages": messages},
     )
     return Outside(
@@ -194,11 +201,25 @@ async def status(w: Worker, thread_id: str) -> str | None:
     return outcome.status if outcome else None
 
 
+async def import_into_storage(world: Outside) -> None:
+    """`dispatch-spike fleet import`: the trucks of the config (and .env) into the main
+    database, once, before the worker first starts."""
+    storage = create_adapter(Port.STORAGE, world.config.storage, tenant_id=world.tenant)
+    store = fleet_store(storage)
+    assert store is not None
+    seed = world.config.model_copy(update={"fleet": FleetSettings.model_validate(FLEET)})
+    assert await import_fleet(seed, store) == {"carrier": 2, "truck": 3, "driver": 3}
+
+
 async def walk(world: Outside, messages: DriverMessages) -> None:
     tg = world.telegram
+    if world.config.fleet.source == "storage":
+        await import_into_storage(world)
 
     # 1. truck 101 marked free: its shortlist; the best load's bid goes out on an approval
     async with worker(world) as w:
+        from_config = isinstance(w.flow.providers.fleet, ConfigFleet)
+        assert from_config is (world.config.fleet.source == "config")
         tg.say(ANNA, "/free 101 Savannah, GA 12/14 08:00")
         await w.poll_telegram_once()
         shortlist = cards(world)[-1]
@@ -295,17 +316,23 @@ async def walk(world: Outside, messages: DriverMessages) -> None:
     assert booked["how"] == "an answer to our bid"
 
 
-@pytest.mark.parametrize("messages", MODES)
+@pytest.mark.parametrize(("messages", "fleet"), CASES)
 async def test_a_free_truck_goes_all_the_way_to_a_dispatched_load(
-    messages: DriverMessages, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    messages: DriverMessages,
+    fleet: FleetSourceName,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await walk(outside(tmp_path, monkeypatch, messages), messages)
+    await walk(outside(tmp_path, monkeypatch, messages, fleet), messages)
 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(not POSTGRES_URL, reason="DISPATCH_TEST_POSTGRES_URL not set")
-@pytest.mark.parametrize("messages", MODES)
+@pytest.mark.parametrize(("messages", "fleet"), CASES)
 async def test_the_same_on_postgres(
-    messages: DriverMessages, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    messages: DriverMessages,
+    fleet: FleetSourceName,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    await walk(outside(tmp_path, monkeypatch, messages, POSTGRES_URL), messages)
+    await walk(outside(tmp_path, monkeypatch, messages, fleet, POSTGRES_URL), messages)

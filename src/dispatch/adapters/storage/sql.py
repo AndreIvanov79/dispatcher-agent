@@ -22,16 +22,19 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
+    delete,
     insert,
     select,
     update,
 )
 from sqlalchemy.exc import IntegrityError
 
-from dispatch.domain import Carrier, Load
+from dispatch.domain import Carrier, Driver, Load, Truck
 from dispatch.domain.models import utcnow
 from dispatch.infra.sql import make_engine, write_transaction
 from dispatch.ports.base import Capability, ConflictError, NotFoundError
+from dispatch.ports.fleet import Fleet, FleetKind, FleetRecord, fleet_from, fleet_key
 from dispatch.ports.storage import LoadQuery
 
 metadata = MetaData()
@@ -66,6 +69,25 @@ carriers = Table(  # carriers we dealt with; the vetting is reused while fresh
     Index("carriers_tenant_mc", "tenant_id", "mc_number"),
     Index("carriers_tenant_dot", "tenant_id", "dot_number"),
 )
+# The trucks we dispatch (DISPATCH_FLEET_SOURCE=storage): our client carriers, their
+# trucks and drivers, one JSON document each. `key` is what must not repeat in a tenant's
+# fleet: a unit number (case ignored), an MC number.
+fleet = Table(
+    "fleet",
+    metadata,
+    Column("tenant_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),  # carrier | truck | driver
+    Column("id", String, primary_key=True),
+    Column("key", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+    UniqueConstraint("tenant_id", "kind", "key", name="fleet_tenant_kind_key"),
+)
+FLEET_MODELS: dict[str, type[Carrier] | type[Truck] | type[Driver]] = {
+    "carrier": Carrier,
+    "truck": Truck,
+    "driver": Driver,
+}
 
 
 class SqlLoadRepository:
@@ -97,6 +119,15 @@ class SqlLoadRepository:
         self, *, mc_number: str | None = None, dot_number: str | None = None
     ) -> Carrier | None:
         return await asyncio.to_thread(self._find_carrier, mc_number, dot_number)
+
+    async def fleet(self) -> Fleet:
+        return await asyncio.to_thread(self._fleet)
+
+    async def save_fleet_record(self, record: FleetRecord) -> FleetRecord:
+        return await asyncio.to_thread(self._save_fleet_record, record)
+
+    async def remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        return await asyncio.to_thread(self._remove_fleet_record, kind, record_id)
 
     # --- implementation --------------------------------------------------------------
 
@@ -192,6 +223,41 @@ class SqlLoadRepository:
                 if data is not None:
                     return Carrier.model_validate_json(data)
         return None
+
+    def _fleet(self) -> Fleet:
+        stmt = select(fleet.c.kind, fleet.c.data).where(fleet.c.tenant_id == self.tenant_id)
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt).all()
+        return fleet_from(FLEET_MODELS[kind].model_validate_json(data) for kind, data in rows)
+
+    def _save_fleet_record(self, record: FleetRecord) -> FleetRecord:
+        kind, key = fleet_key(record)
+        if record.tenant_id != self.tenant_id:
+            raise ValueError(f"{kind} belongs to tenant {record.tenant_id!r}")
+        mine = (fleet.c.tenant_id == self.tenant_id, fleet.c.kind == kind)
+        row = {"key": key, "updated_at": utcnow().isoformat(), "data": record.model_dump_json()}
+        try:
+            with write_transaction(self.engine) as conn:
+                taken = conn.execute(
+                    select(fleet.c.id).where(*mine, fleet.c.key == key, fleet.c.id != record.id)
+                ).scalar_one_or_none()
+                if taken is not None:
+                    raise ConflictError(f"{kind} {key} is in the fleet already ({taken})")
+                changed = conn.execute(
+                    update(fleet).where(*mine, fleet.c.id == record.id).values(**row)
+                ).rowcount
+                if not changed:
+                    new = {"tenant_id": self.tenant_id, "kind": kind, "id": record.id, **row}
+                    conn.execute(insert(fleet).values(**new))
+        except IntegrityError as exc:  # the same unit or MC saved concurrently
+            raise ConflictError(f"{kind} {key} is in the fleet already") from exc
+        return record
+
+    def _remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        with write_transaction(self.engine) as conn:
+            mine = (fleet.c.tenant_id == self.tenant_id, fleet.c.kind == kind)
+            removed = conn.execute(delete(fleet).where(*mine, fleet.c.id == record_id)).rowcount
+        return bool(removed)
 
     @staticmethod
     def _row(load: Load) -> dict[str, Any]:

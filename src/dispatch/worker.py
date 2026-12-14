@@ -565,6 +565,8 @@ class Worker:
                 "\nAsk your admin to add it to .env: DISPATCHERS (Name:id) for a dispatcher, "
                 "DRIVERS (Name:id:unit) for a driver."
             )
+            if self.config.fleet.source == "storage":
+                reply += " With the fleet in the database: then `dispatch-spike fleet import`."
         await self.bot.send_message(message["chat"]["id"], reply)
 
     async def _fleet(self) -> Fleet | None:
