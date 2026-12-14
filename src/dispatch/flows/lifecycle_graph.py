@@ -13,7 +13,14 @@ Carrier (a broker's rate confirmation for one of our trucks, or `/booked`):
 
     (truck matched?) ─(no)→ ask_truck → wait: truck ─(chosen)→ carrier_booked
                      │                              └─(not ours)→ END (cancelled)
-                     └─(yes)→ carrier_booked → wait: dispatched | rate_con → dispatched → END
+                     └─(yes)→ carrier_booked
+
+    carrier_booked ─(booked by phone, no rate con yet)→ wait_carrier
+                   ├─(DISPATCH_DRIVER_MESSAGES=dispatcher)→ instructions → wait_carrier
+                   └─(=driver)→ [driver_approve] → driver_send ─(sent)→ END (dispatched)
+                                                              └─(not sent)→ instructions
+    wait_carrier: dispatched (“Sent”, /dispatched) → dispatched → END
+                  rate_con (the phone booking's came) → carrier_booked
 
 It starts when an email brings a brokered tender or a rate confirmation for our trucks
 (the inbound graph hands over), and can last days. A `wait` step pauses on
@@ -34,12 +41,15 @@ from langgraph.types import interrupt
 
 from dispatch.domain import Direction, LoadStatus, transition
 from dispatch.domain.status import ON_THE_BOARDS
+from dispatch.driver_messages import DRIVER_ACTION, driver_text
 from dispatch.flows import ratecon, tender
 from dispatch.flows.agent_steps import AgentResult, AgentStep, AgentSteps, merge_runs
 from dispatch.flows.inbound import InboundServices
-from dispatch.infra.idempotency import Outbox
+from dispatch.infra.idempotency import InDoubtError, Outbox
 from dispatch.negotiation import judge, next_step
-from dispatch.notify import truck_question
+from dispatch.notify import driver_card, instructions_card, truck_question
+from dispatch.policies import Mode
+from dispatch.ports.base import PortError, ProviderUnavailableError
 from dispatch.vetting import vet_offers
 
 LOAD_VALUES = (
@@ -48,6 +58,7 @@ LOAD_VALUES = (
     "desk_summary",
     "posting_summary",
     "negotiation_summary",
+    "instructions",
     "last_event",
 )
 EVENT = "event"  # interrupt type of a wait
@@ -60,6 +71,9 @@ class LoadState(TypedDict, total=False):
     posting_summary: str | None
     negotiation_summary: str | None
     expected_step: dict[str, Any] | None  # the rules' next step, taken before the agent ran
+    driver: dict[str, Any] | None  # the driver's instructions being sent (direction carrier)
+    driver_answer: dict[str, Any] | None  # the dispatcher's answer to their approval
+    instructions: str | None  # how they went: to the driver, or to the dispatcher
     last_event: dict[str, Any] | None  # the event that ended the latest wait
     # anthropic runtime: agent name → AgentRun (JSON), and decisions waiting for it
     claude_runs: Annotated[dict[str, Any], merge_runs]
@@ -114,6 +128,7 @@ def build_lifecycle(
     storage = ctx.providers.storage
     services = services or InboundServices()
     outbox = outbox or Outbox(steps.idempotency, steps.audit, ctx.config.tenant_id)
+    trucking = ctx.config.truck_dispatch
 
     async def route(state: LoadState) -> str:
         load = await storage.get(state["load_id"])
@@ -174,11 +189,136 @@ def build_lifecycle(
         return "carrier_booked" if load.truck is not None else "wait_truck"
 
     async def carrier_booked(state: LoadState) -> LoadState:
-        return {}
+        """Booked for a truck of ours: the driver's instructions, the tenant's way
+        (DISPATCH_DRIVER_MESSAGES). A load booked by phone waits for its rate
+        confirmation first: until then its stops are only the board's cities."""
+        load = await storage.get(state["load_id"])
+        if (load.status is not LoadStatus.BOOKED or load.truck is None
+                or ratecon.awaits_rate_con(load)):  # fmt: skip
+            return {"driver": None}
+        fleet = await ratecon.fleet_of(ctx)
+        truck = fleet.truck(load.truck.truck_id)
+        driver = fleet.driver_of(truck) if truck else None
+        unit = load.truck.unit_number
+        plan: dict[str, Any] = {
+            "text": driver_text(load, show_rate=trucking.show_rate),
+            "name": driver.name if driver else None,
+            "driver_id": driver.id if driver else None,
+            "to_driver": False,
+            "why": None,
+        }
+        if trucking.driver_messages == "dispatcher":
+            return {"driver": plan}
+        if driver is None:
+            return {"driver": {**plan, "why": f"truck {unit} has no driver in the fleet"}}
+        if not driver.telegram_chat_id:
+            return {"driver": {**plan, "why": f"{driver.name} has no Telegram id in the fleet"}}
+        args = {"load_id": load.id}
+        view = {**args, "unit_number": unit, "show_rate": trucking.show_rate}
+        decision = ctx.config.policies.decide(DRIVER_ACTION, view, external=True)
+        steps.audit.record("policy.decision", tool=DRIVER_ACTION, mode=decision.mode.value,
+                           reason=decision.reason, args=args, load_id=load.id)  # fmt: skip
+        if decision.mode is Mode.DENY:
+            return {"driver": {**plan, "why": f"company policy ({decision.reason})"}}
+        card = driver_card(load, driver.name, plan["text"])
+        plan.update(to_driver=True, mode=decision.mode.value, reason=decision.reason, card=card)
+        return {"driver": plan, "driver_answer": None}
+
+    async def after_carrier_booked(state: LoadState) -> str:
+        load = await storage.get(state["load_id"])
+        plan = state.get("driver")
+        if load.status is not LoadStatus.BOOKED:
+            return END  # dispatched (or closed) another way
+        if not plan:
+            return "wait_carrier"
+        if not plan["to_driver"]:
+            return "instructions"
+        return "driver_send" if plan["mode"] == Mode.AUTO.value else "driver_approve"
+
+    async def driver_approve(state: LoadState) -> LoadState:
+        plan = state.get("driver") or {}
+        answer = interrupt(
+            {
+                "name": DRIVER_ACTION,
+                "args": {"load_id": state["load_id"]},
+                "description": f"Approval needed: {DRIVER_ACTION}. Policy: {plan['reason']}.",
+                "allowed_decisions": ["approve", "reject"],
+                "runtime": "code",
+                "card": plan["card"],
+            }
+        )
+        return {"driver_answer": dict(answer or {})}
+
+    async def driver_send(state: LoadState) -> LoadState:
+        """The instructions to the driver in Telegram, once; the load is dispatched. The
+        driver's chat id stays in the fleet and the notifier: not in the run, the audit
+        or a card. Not sent (rejected, refused, in doubt): the dispatcher gets them."""
+        load = await storage.get(state["load_id"])
+        plan = dict(state.get("driver") or {})
+        answer = state.get("driver_answer")
+        if answer is not None and answer.get("type") != "approve":
+            why = answer.get("message") or "rejected"
+            return {"driver": {**plan, "to_driver": False, "why": why}, "driver_answer": None}
+        if load.status is not LoadStatus.BOOKED:
+            return {"driver": None, "driver_answer": None}  # dispatched another way meanwhile
+        fleet = await ratecon.fleet_of(ctx)
+        driver = next((d for d in fleet.drivers if d.id == plan.get("driver_id")), None)
+        name = plan.get("name") or "the driver"
+        if driver is None:
+            return {"driver": {**plan, "to_driver": False, "why": f"{name} left the fleet"}}
+        args = {"load_id": load.id}
+        key = outbox.key(load.id, "driver")
+
+        async def send() -> str:
+            try:
+                return "sent:" + await services.notifier.driver(driver, plan["text"])
+            except ProviderUnavailableError:
+                raise  # it may have gone: in doubt
+            except PortError as exc:  # it did not go
+                return f"refused: {exc}"
+
+        try:
+            result = await outbox.once(key, DRIVER_ACTION, send, load_id=load.id)
+        except (InDoubtError, ProviderUnavailableError):
+            why = f"Telegram did not answer, so they may have reached {name} already: ask"
+            return {"driver": {**plan, "to_driver": False, "why": why}, "driver_answer": None}
+        if result.startswith("refused"):
+            error = result.removeprefix("refused: ")
+            steps.audit.record("tool.executed", tool=DRIVER_ACTION, key=key, status="error",
+                               error=error[:300], args=args, load_id=load.id)  # fmt: skip
+            why = (f"Telegram did not deliver them ({error}); {name} has to write /start "
+                   "to the bot once")  # fmt: skip
+            return {"driver": {**plan, "to_driver": False, "why": why}, "driver_answer": None}
+        steps.audit.record("tool.executed", tool=DRIVER_ACTION, key=key, status="success",
+                           args=args, load_id=load.id)  # fmt: skip
+        await tender.mark_dispatched(ctx, load.id)
+        unit = load.truck.unit_number if load.truck else "?"
+        ref = load.refs.shipment_id or load.id
+        await alert(load.id, "driver:sent",
+                    f"📲 Load {ref}: the instructions went to {name} (truck {unit}) in "
+                    "Telegram.")  # fmt: skip
+        return {"driver": None, "driver_answer": None, "instructions": f"sent to {name}"}
+
+    def after_driver_send(state: LoadState) -> str:
+        return "instructions" if state.get("driver") else END
+
+    async def instructions(state: LoadState) -> LoadState:
+        """The instructions to the load's dispatcher, to forward, with “Sent”."""
+        load = await storage.get(state["load_id"])
+        plan = state.get("driver") or {}
+        text, buttons = instructions_card(load, plan.get("name"), plan["text"],
+                                          why=plan.get("why"))  # fmt: skip
+
+        async def send() -> str:
+            return await services.notifier.card(text, buttons, to=load.assigned_dispatcher) or ""
+
+        await outbox.once(outbox.key(load.id, "instructions"), "instructions_card", send,
+                          load_id=load.id)  # fmt: skip
+        return {"driver": None, "driver_answer": None, "instructions": "to the dispatcher"}
 
     def after_carrier_wait(state: LoadState) -> str:
         event = state.get("last_event") or {}
-        return "wait_carrier" if event.get("kind") == "rate_con" else "dispatched"
+        return "carrier_booked" if event.get("kind") == "rate_con" else "dispatched"
 
     async def price(state: LoadState) -> LoadState:
         await tender.price(ctx, state["load_id"])
@@ -251,16 +391,24 @@ def build_lifecycle(
     graph.add_node("wait_truck", wait_for("truck"))
     graph.add_node("choose_truck", choose_truck)
     graph.add_node("carrier_booked", carrier_booked)
-    # a load booked by phone hears when its rate confirmation came (step 7 waits for it)
+    graph.add_node("driver_approve", driver_approve)
+    graph.add_node("driver_send", driver_send)
+    graph.add_node("instructions", instructions)
+    # a load booked by phone hears when its rate confirmation came: then its instructions
     graph.add_node("wait_carrier", wait_for("dispatched", "rate_con"))
     graph.add_conditional_edges(START, route, ["price", "ask_truck", "carrier_booked"])
     graph.add_edge("ask_truck", "wait_truck")
     graph.add_edge("wait_truck", "choose_truck")
     graph.add_conditional_edges("choose_truck", after_choose,
                                 ["carrier_booked", "wait_truck", END])  # fmt: skip
-    graph.add_edge("carrier_booked", "wait_carrier")
+    graph.add_conditional_edges("carrier_booked", after_carrier_booked,
+                                ["wait_carrier", "instructions", "driver_approve",
+                                 "driver_send", END])  # fmt: skip
+    graph.add_edge("driver_approve", "driver_send")
+    graph.add_conditional_edges("driver_send", after_driver_send, ["instructions", END])
+    graph.add_edge("instructions", "wait_carrier")
     graph.add_conditional_edges("wait_carrier", after_carrier_wait,
-                                ["wait_carrier", "dispatched"])  # fmt: skip
+                                ["carrier_booked", "dispatched"])  # fmt: skip
     graph.add_node("price", price)
     graph.add_node("wait_decision", wait_for("decide_again", again="shipper_desk"))
     graph.add_node("wait_post", wait_for("post_again", again="loadboard"))

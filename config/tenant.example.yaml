@@ -72,6 +72,9 @@ providers:
 #              price check's target or max buy; 1.0 = equal)
 #   counter_offer, book_carrier: vetting_verdict (pass | warn | fail | unvetted),
 #              offer_amount, rate_to_target, rate_to_max_buy (of the counter, else the offer)
+#   bid_load: amount, rpm, all_in_rpm, deadhead_miles, loaded_miles, market_pct,
+#              broker_check (ok | unchecked), rate_to_min_rpm (computed by code)
+#   dispatch_driver: unit_number, show_rate
 policies:
   default_external: approve   # anything that leaves the system needs a dispatcher at first
   default_internal: auto
@@ -103,6 +106,9 @@ policies:
       deny_if:
         - {arg: vetting_verdict, op: ne, value: pass}   # only carriers that passed vetting
     send_message: {mode: approve}
+    bid_load: {mode: approve}         # emails a broker our bid for a free truck
+    dispatch_driver: {mode: approve}  # the bot sends a driver the load's instructions
+                                      # (DISPATCH_DRIVER_MESSAGES=driver)
 
 # Price check of every brokered tender (no model; see src/dispatch/domain/pricing.py).
 # Expected carrier cost = the market average (blended with our own median once we

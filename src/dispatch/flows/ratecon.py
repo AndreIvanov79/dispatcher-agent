@@ -285,10 +285,11 @@ async def complete_phone_load(
     repo = ctx.providers.storage
     new = await repo.get(new_id)
     refs = new.refs.model_copy(update={"extra": {**phone.refs.extra, **new.refs.extra}})
-    update: dict[str, Any] = {"refs": refs, "source": new.source, "documents": [
-        *phone.documents, *new.documents]}  # fmt: skip
+    # the notes are the broker's now (the driver reads them), not ours about the phone call
+    update: dict[str, Any] = {"refs": refs, "source": new.source, "notes": new.notes,
+                              "documents": [*phone.documents, *new.documents]}  # fmt: skip
     for name in ("customer_name", "equipment", "equipment_length_ft", "commodity",
-                 "weight_lbs", "stops", "notes"):  # fmt: skip
+                 "weight_lbs", "stops"):  # fmt: skip
         if (value := getattr(new, name)) not in (None, [], ""):
             update[name] = value
     if new.rates.linehaul is not None:
@@ -360,6 +361,12 @@ def phone_load(
 
 def phone_found(c: Candidate, truck: Truck, item: Availability | None) -> TruckFound:
     return TruckFound(truck, f"booked by phone (#{c.match.external_id})", item)
+
+
+def awaits_rate_con(load: Load) -> bool:
+    """A load booked by phone whose rate confirmation has not come: its stops are only
+    the board's cities, so the driver's instructions wait for it."""
+    return load.direction is Direction.CARRIER and load.source is None
 
 
 async def fleet_of(ctx: TenderContext) -> Fleet:

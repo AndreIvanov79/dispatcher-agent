@@ -19,6 +19,7 @@ class FakeTelegram:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.updates: list[dict[str, Any]] = []
         self.fail: list[dict[str, Any]] = []  # error bodies for the next calls
+        self.never_started: set[str] = set()  # chats of people who never wrote to the bot
         self.next_message_id = 100
         self.next_update_id = 1
 
@@ -83,6 +84,10 @@ class FakeTelegram:
             offset = int(data.get("offset") or 0)
             return _ok([u for u in self.updates if u["update_id"] >= offset])
         if method in ("sendMessage", "sendDocument"):
+            if str(data.get("chat_id")) in self.never_started:
+                description = "Forbidden: bot can't initiate conversation with a user"
+                return httpx.Response(403, json={"ok": False, "error_code": 403,
+                                                 "description": description})  # fmt: skip
             self.next_message_id += 1
             data["message_id"] = self.next_message_id
             return _ok({"message_id": self.next_message_id,

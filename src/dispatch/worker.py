@@ -706,6 +706,35 @@ class Worker:
             await self.bot.edit_text(message["chat"]["id"], message["message_id"], marked)
         await answer(callback["id"], said)
 
+    async def handle_sent_button(self, callback: dict[str, Any], load_id: str) -> None:
+        """“Sent” on the driver's instructions: the dispatcher forwarded them, the load's
+        run marks it dispatched (like /dispatched, and pressed once)."""
+        assert self.bot is not None
+        answer = self.bot.answer_callback
+        person = self.config.dispatcher_by_telegram(callback["from"]["id"])
+        if person is None:
+            await answer(callback["id"], "You are not on the dispatcher list")
+            return
+        load = await self._load(load_id)
+        if load is None:
+            await answer(callback["id"], "Unknown load")
+            return
+        if load.status is not LoadStatus.BOOKED:
+            await answer(callback["id"], f"The load is {load.status.value} already")
+            return
+        queued = await asyncio.to_thread(self.db.add_event, self.tenant, load.id, "dispatched",
+                                         {"by": person.name, "how": "instructions sent"},
+                                         dedupe_key=f"dispatched:{load.id}")  # fmt: skip
+        if not queued:
+            await answer(callback["id"], "Already pressed")
+            return
+        message = callback.get("message") or {}
+        if message:
+            shown = escape(message.get("text") or "")
+            marked = f"{shown}\n\n✅ Sent by {escape(person.name)}"
+            await self.bot.edit_text(message["chat"]["id"], message["message_id"], marked)
+        await answer(callback["id"], "✅ Dispatched")
+
     async def _eld_place(self, truck: Truck) -> str | None:
         """ "City, ST" where the truck's ELD shows it, or None."""
         if not truck.eld_vehicle_id:
@@ -932,6 +961,9 @@ class Worker:
             return
         if kind == "lt":
             await self.handle_which_truck_button(callback, rest)
+            return
+        if kind == "dd":
+            await self.handle_sent_button(callback, rest)
             return
         token, _, pressed = rest.partition(":")
         if kind != "ap" or pressed not in ("approve", "reject"):

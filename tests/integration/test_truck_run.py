@@ -444,10 +444,12 @@ async def test_a_rate_con_nothing_matches_asks_which_truck(
         said = await press(world, BORIS, card, "🚛 101 · Savannah, GA")
         assert callback_answers(world)[-1] == "🚛 Truck 101"
         assert world.telegram.sent("editMessageText")[-1]["text"].endswith("🚛 Truck 101 (Boris)")
-        assert said == [
+        instructions, summary = said
+        assert instructions.startswith("📋 <b>Instructions for truck 101 · Mike</b>")
+        assert summary == (
             "Shipment QL-48213: booked · truck 101 · carrier Pine Road Trucking LLC "
             "(MC 223344, DOT 3344556) at $2,900.00"
-        ]
+        )
         load = await the_load(world)
         assert load.status is LoadStatus.BOOKED and load.truck is not None
         assert load.truck.unit_number == "101" and load.truck.availability_id is not None
@@ -479,6 +481,7 @@ async def test_a_load_booked_by_phone_is_completed_by_its_rate_con(
             "it sent to the dispatch mailbox."
         ]
         await world.worker.events_pass()
+        assert not any(t.startswith("📋") for t in texts(world))  # only cities known yet
         storage = world.worker.flow.providers.storage
         (phone,) = await storage.find(LoadQuery(statuses=[LoadStatus.BOOKED]))
         assert phone.refs.shipment_id is None and phone.refs.extra["board_id"] == "SB-1001"
@@ -497,6 +500,11 @@ async def test_a_load_booked_by_phone_is_completed_by_its_rate_con(
         (copy,) = await storage.find(LoadQuery(statuses=[LoadStatus.CANCELLED]))
         assert copy.refs.extra["rate_con_of"] == phone.id
         assert await runs(world, phone.id) == [("waiting", ["dispatched", "rate_con"])]
+        # now the driver's instructions, from the rate confirmation (not our phone notes)
+        instructions = last_card(world)["text"]
+        assert instructions.startswith("📋 <b>Instructions for truck 101 · Mike</b> · load QL-")
+        assert "Coastal Paper Co" in instructions and "by phone" not in instructions
+        assert done.notes is not None and "by phone" not in done.notes
         events = [e for e in world.db.audit_log("test").entries() if e.event == "event.delivered"]
         assert [e.data["kind"] for e in events if e.data["load_id"] == phone.id] == ["rate_con"]
 

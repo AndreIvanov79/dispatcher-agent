@@ -18,11 +18,12 @@ from typing import Any, Literal, Protocol
 from dispatch.adapters.messaging.telegram import Button, TelegramBot, escape
 from dispatch.adapters.storage.sheets_layout import EQUIPMENT_NAMES
 from dispatch.config import TenantConfig
-from dispatch.domain import Load, Offer
+from dispatch.domain import Driver, Load, Offer
 from dispatch.domain.models import EQUIPMENT_LABELS
+from dispatch.driver_messages import broker_email
 from dispatch.flows.base import ApprovalRequest
 from dispatch.infra.system_db import SystemDB
-from dispatch.ports.base import Port
+from dispatch.ports.base import Port, PortError
 from dispatch.ports.documents import RenderedDocument
 from dispatch.tools.replies import accept_text, counter_text, decline_text
 from dispatch.truck_dispatch import Candidate, Shortlist
@@ -72,6 +73,12 @@ class Notifier(Protocol):
         the load's run waits for one."""
         ...
 
+    async def driver(self, driver: Driver, text: str) -> str:
+        """A message (plain `text`) to a driver of ours, in their own chat with the bot.
+        Returns the message's id. Raises `PortError` when it cannot be delivered: no
+        Telegram id, or the driver never wrote to the bot."""
+        ...
+
 
 @dataclass
 class RecordingNotifier:
@@ -112,6 +119,12 @@ class RecordingNotifier:
         self.sent.append(("deadline", {"load_id": load.id, "text": text,
                                        "decide_again": decide_again}))  # fmt: skip
         log.info("deadline: %s", text)
+
+    async def driver(self, driver: Driver, text: str) -> str:
+        if not driver.telegram_chat_id:
+            raise PortError(f"{driver.name} has no Telegram id")
+        self.sent.append(("driver", {"driver": driver.name, "text": text}))
+        return str(len(self.sent))
 
 
 # --- card text (Telegram HTML) -------------------------------------------------------
@@ -512,6 +525,58 @@ def bid_card(n: int, c: Candidate, *, unit: str, to: str, subject: str, text: st
     )
 
 
+SENT_BUTTON = "✅ Sent"
+CARD_TEXT_MAX = 3000  # a Telegram message holds 4096 characters
+
+
+def _instructions(text: str) -> str:
+    if len(text) > CARD_TEXT_MAX:
+        text = text[:CARD_TEXT_MAX].rstrip() + "\n…"
+    return f"<pre>{escape(text)}</pre>"
+
+
+def _sign_line(load: Load) -> str:
+    to = broker_email(load)
+    where = f"send it back to {to}" if to else "send it back to the broker"
+    return escape(f"✍️ Sign the rate confirmation and {where}, if not done yet.")
+
+
+def _for_truck(load: Load, driver: str | None) -> str:
+    unit = load.truck.unit_number if load.truck else "?"
+    return f"truck {unit}" + (f" · {driver}" if driver else "")
+
+
+def instructions_card(
+    load: Load, driver: str | None, text: str, *, why: str | None = None
+) -> tuple[str, list[list[Button]]]:
+    """The driver's instructions for the dispatcher to forward, and “Sent” when done
+    (the load goes dispatched)."""
+    name = escape(load.refs.shipment_id or load.id)
+    lines = [f"📋 <b>Instructions for {escape(_for_truck(load, driver))}</b> · load {name}"]
+    if why:
+        lines.append(escape(f"Not sent to the driver: {why}."))
+    lines += [escape(f"Forward them to the driver, then press {SENT_BUTTON}."),
+              _instructions(text), _sign_line(load)]  # fmt: skip
+    return "\n".join(lines), [[(SENT_BUTTON, f"dd:{load.id}")]]
+
+
+def driver_card(load: Load, driver: str, text: str) -> str:
+    """The approval card of the driver's instructions: the exact message, and to whom."""
+    name = escape(load.refs.shipment_id or load.id)
+    to = escape(_for_truck(load, driver))
+    return "\n".join(
+        [
+            f"🔔 <b>Send the instructions to {to}?</b> · load {name}",
+            escape(
+                "Approve sends them to the driver in Telegram and the load goes "
+                "dispatched. Reject: you forward them yourself."
+            ),
+            _instructions(text),
+            _sign_line(load),
+        ]
+    )
+
+
 # Where an undecided tender stands, for its deadline reminder
 RunState = Literal["card", "again", "stopped", "none"]
 RUN_HINTS: dict[RunState, str] = {
@@ -636,3 +701,8 @@ class TelegramNotifier:
             return
         buttons = [[(AGAIN_BUTTON, f"again:{load.id}")]] if decide_again else None
         await self.bot.send_message(chat, text, buttons=buttons)
+
+    async def driver(self, driver: Driver, text: str) -> str:
+        if not driver.telegram_chat_id:
+            raise PortError(f"{driver.name} has no Telegram id")
+        return str(await self.bot.send_message(driver.telegram_chat_id, escape(text)))
