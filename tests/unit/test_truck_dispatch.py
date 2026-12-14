@@ -183,6 +183,27 @@ async def test_the_mock_board_makes_up_loads_around_real_cities() -> None:
     assert all(m.destination.endswith("TX") for m in await board.search_loads(narrow))
 
 
+async def test_a_trial_board_sends_bids_to_an_address_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    criteria = SearchCriteria(origin_city="Savannah", origin_state="GA", equipment="V",
+                              pickup_date=date(2026, 12, 14))  # fmt: skip
+    monkeypatch.setenv("TRIAL_BROKER", " broker@trial.example ")
+    board = MockLoadBoard(broker_email_env="TRIAL_BROKER")
+    found = await board.search_loads(criteria)
+    assert found and {m.contact_email for m in found} == {"broker@trial.example"}
+    assert [m.external_id for m in found] == [
+        m.external_id for m in await MockLoadBoard().search_loads(criteria)
+    ]
+    monkeypatch.setenv("TRIAL_BROKER", "not an address")
+    with pytest.raises(ValueError, match=r"TRIAL_BROKER in \.env holds no address") as caught:
+        MockLoadBoard(broker_email_env="TRIAL_BROKER")
+    assert "not an address" not in str(caught.value)
+    monkeypatch.delenv("TRIAL_BROKER")
+    with pytest.raises(ValueError, match="holds no address"):
+        MockLoadBoard(broker_email_env="TRIAL_BROKER")
+
+
 async def test_the_mock_eld_knows_the_vehicles_it_is_given() -> None:
     eld = MockEld(vehicles={"veh-101": "Savannah, GA"}, hos={"drv-1": {"drive": 90}})
     where = await eld.get_location("veh-101")

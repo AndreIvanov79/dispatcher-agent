@@ -23,6 +23,8 @@ storage:
 #     worksheet: Loads         # default: the first tab
 #     layout: tender_full      # or dispatcher_board, or your own:
 #     # columns: [{header: "Ref #", value: shipment_id}, {header: Lane, value: origin_with_time}]
+#     # Carrier shows who hauls a booked load; `truck` gives the unit of our truck alone.
+#     fleet_worksheet: Fleet   # DISPATCH_FLEET_SOURCE=storage: the fleet, one row per truck
 
 # Integrations. A list means fan-out (e.g. post to several load boards).
 providers:
@@ -37,6 +39,10 @@ providers:
   #   - provider: imap
   #     options: {host: imap.example.com, smtp_host: smtp.example.com}
   loadboard: [{provider: mock, options: {board_name: mockboard}}]
+  # The mock board makes up loads between real cities around a free truck, with made-up
+  # brokers (.example addresses: a bid to them bounces). For a trial run, send every bid
+  # to a mailbox of yours named in .env, and answer it with a rate con:
+  # loadboard: [{provider: mock, options: {broker_email_env: DISPATCH_TRIAL_BROKER_EMAIL}}]
   rates: [{provider: mock}]
   mileage: [{provider: mock}]
   # Road miles from OSRM. The default server is the public FOSSGIS one: free, best effort,
@@ -50,6 +56,10 @@ providers:
   # vetting: [{provider: fmcsa, options: {min_authority_days: 90}}]
   tracking: [{provider: mock}]
   eld: [{provider: mock}]
+  # Where the mock ELD puts trucks (`/free <unit>` with no place) and the hours left, in
+  # minutes, of its drivers (not listed: a full day):
+  # eld: [{provider: mock, options: {vehicles: {veh-101: "Savannah, GA"},
+  #                                  hos: {drv-101: {drive: 300, shift: 420, cycle: 2400}}}}]
   accounting: [{provider: mock}]
   factoring: [{provider: mock}]
   edi: [{provider: mock}]
@@ -106,7 +116,11 @@ policies:
       deny_if:
         - {arg: vetting_verdict, op: ne, value: pass}   # only carriers that passed vetting
     send_message: {mode: approve}
-    bid_load: {mode: approve}         # emails a broker our bid for a free truck
+    bid_load:                         # emails a broker our bid for a free truck
+      mode: approve
+      # deny_if:
+      #   - {arg: rate_to_min_rpm, op: lt, value: 1}      # never bid under the truck's min
+      #   - {arg: broker_check, op: ne, value: ok}        # only brokers that were checked
     dispatch_driver: {mode: approve}  # the bot sends a driver the load's instructions
                                       # (DISPATCH_DRIVER_MESSAGES=driver)
 
@@ -135,7 +149,8 @@ negotiation:
 
 # The trucks we dispatch (direction carrier): our client carriers and their trucks.
 # DISPATCH_FLEET_SOURCE in .env picks where they come from: `config` (here) or
-# `storage` (the main database). No people here: client names come from CARRIERS and
+# `storage` (the main database: `dispatch-spike fleet import` copies this one there; with
+# Google Sheets, the Fleet tab). No people here: client names come from CARRIERS and
 # drivers from DRIVERS in .env. Dispatchers mark a truck free with
 # `/free <unit> <City, ST> [MM/DD [HH:MM]]`, busy with `/busy <unit>`; `/fleet` lists them.
 # fleet:
@@ -148,6 +163,7 @@ negotiation:
 #       length_ft: 53
 #       home: "Savannah, GA"
 #       eld_vehicle_id: "veh-101"   # the truck in the ELD (Motive, Samsara)
+#       eld_driver_id: "drv-101"    # its driver there (hours of service)
 #       # its own limits (default: truck_dispatch below)
 #       # max_deadhead_miles: 120
 #       # min_rpm: 2.25
@@ -165,6 +181,14 @@ truck_dispatch:
   min_rpm: 2.0              # $ per loaded mile
   shortlist_size: 5
   free_for_hours: 48        # a /free mark expires after this
+  # pickup_window_days: 1   # loads picked up up to this many days after the truck is free
+  # max_weight_lbs: 45000
+  # Points: all-in $ per mile in cents, plus a reload bonus and the rate against market.
+  # reload_points: 4        # per load out of the delivery city (up to reload_points_max)
+  # reload_points_max: 20
+  # market_points: 1        # per % over market (minus under it)
+  # bid_over_posted_max: 0.10   # the bid: the posted rate, raised toward market by ≤ 10%
+  # road_miles: false       # empty miles of the picks by road (providers.mileage)
 
 # Tender response deadlines: one reminder this long before an undecided tender is due
 # (with a "Decide again" button when nobody decided it) and one notice when it is past
@@ -270,4 +294,5 @@ anthropic:
     offer_intake: {effort: low}   # a carrier's price, when the template cannot read it
     shipper_desk: {effort: high}
     negotiation: {effort: high}   # counters and bookings (negotiation.mode: agent)
+    truck_dispatch: {effort: medium}   # a free truck's loads (truck_dispatch.mode: agent)
     loadboard: {effort: medium}

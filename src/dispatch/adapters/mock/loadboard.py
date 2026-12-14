@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import zlib
 from datetime import date, timedelta
 from decimal import ROUND_CEILING, Decimal
@@ -90,6 +91,16 @@ BROKERS = (
 )
 
 
+def _broker_email(name: str | None) -> str | None:
+    """The address in the .env variable `name`, never echoed (it is someone's mailbox)."""
+    if name is None:
+        return None
+    value = os.environ.get(name, "").strip()
+    if "@" not in value:
+        raise ValueError(f"loadboard mock: broker_email_env {name} in .env holds no address")
+    return value
+
+
 def _hash(*parts: object) -> int:
     return zlib.crc32("|".join(map(str, parts)).encode())
 
@@ -139,10 +150,14 @@ class MockLoadBoard(CallRecorder):
         self,
         board_name: str = "mockboard",
         matches: list[dict[str, Any]] | None = None,
+        broker_email_env: str | None = None,
         **options: Any,
     ) -> None:
         super().__init__(**options)
         self.board_name = board_name
+        # A trial run: every load's broker email is the address in this .env variable (a
+        # mailbox of yours), so a bid reaches you and not a made-up broker's .example domain.
+        self.broker_email = _broker_email(broker_email_env)
         self.postings: dict[str, LoadPosting] = {}
         # Loads to find instead of made-up ones (tests, evals): LoadMatch fields.
         self.seeded = (
@@ -180,10 +195,14 @@ class MockLoadBoard(CallRecorder):
 
     async def search_loads(self, criteria: SearchCriteria) -> list[LoadMatch]:
         """Seeded loads (option `matches`) when given, else made-up loads between real
-        freight cities around the origin: stable for the same search."""
+        freight cities around the origin: stable for the same search. With
+        `broker_email_env` their broker email is that address."""
         self._record("search_loads", criteria=criteria.model_dump(mode="json"))
         found = self.seeded if self.seeded is not None else self._made_up(criteria)
-        return [m for m in found if _fits(m, criteria)]
+        fits = [m for m in found if _fits(m, criteria)]
+        if self.broker_email:
+            return [m.model_copy(update={"contact_email": self.broker_email}) for m in fits]
+        return fits
 
     def _made_up(self, criteria: SearchCriteria) -> list[LoadMatch]:
         origin = _point(f"{criteria.origin_city}, {criteria.origin_state}")
