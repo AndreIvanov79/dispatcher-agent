@@ -59,6 +59,7 @@ from dispatch.testing.boards import seeded_board
 from dispatch.testing.scenarios import fixed_extraction
 from dispatch.worker import START_COUNTER, Worker
 from tests.conftest import DRIVER_MIKE, FLEET, fixture_text, golden, make_config
+from tests.sheets_fake import FakeWorksheet
 from tests.telegram_fake import TOKEN, FakeTelegram
 
 NOW = datetime(2026, 12, 12, 15, 0, tzinfo=UTC)  # the board's loads pick up on 12/14
@@ -102,6 +103,7 @@ def outside(
     url: str | None = None,
     *,
     agent: AgentRuntime | None = None,  # the dispatch agent's runtime; None: the rules
+    sheets: bool = False,  # loads and the fleet in Google Sheets (two tabs, kept in memory)
 ) -> Outside:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
     monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", "-100")
@@ -109,11 +111,16 @@ def outside(
         monkeypatch.setattr(f"{module}.utcnow", lambda: NOW)
     policies = TenantConfig.from_yaml("config/tenant.example.yaml", environ={}).policies
     tenant = f"e2e{uuid.uuid4().hex[:8]}" if url else "test"  # Postgres is shared: a fresh tenant
-    sqlite = {"provider": "sqlite", "options": {"path": str(tmp_path / "loads.sqlite")}}
+    storage = {"provider": "sqlite", "options": {"path": str(tmp_path / "loads.sqlite")}}
+    if url:
+        storage = {"provider": "postgres", "options": {"url": url}}
+    elif sheets:  # the same tabs across restarts, as a spreadsheet would be
+        tabs = {"sheet": FakeWorksheet(), "fleet_sheet": FakeWorksheet(), "retry_delays": ()}
+        storage = {"provider": "gsheets", "options": tabs}
     mocks = ("mail", "rates", "mileage", "vetting", "messaging", "eld")
     config = make_config(
         tenant_id=tenant,
-        storage={"provider": "postgres", "options": {"url": url}} if url else sqlite,
+        storage=storage,
         providers={**{p: [{"provider": "mock"}] for p in mocks}, "loadboard": [seeded_board()]},
         policies=policies.model_dump(mode="json"),
         dispatchers=[
@@ -348,6 +355,19 @@ async def test_the_dispatch_agent_makes_the_list_on_either_runtime(
 ) -> None:
     world = outside(tmp_path, monkeypatch, "dispatcher", "config", agent=runtime)
     await walk(world, "dispatcher")
+
+
+async def test_loads_and_the_fleet_in_google_sheets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = outside(tmp_path, monkeypatch, "dispatcher", "storage", sheets=True)
+    await walk(world, "dispatcher")
+    options = world.config.storage.options
+    fleet_tab, loads_tab = options["fleet_sheet"], options["sheet"]
+    assert fleet_tab.column("Unit") == ["101", "102", "201"]
+    assert loads_tab.column("Status") == ["dispatched"]
+    hauls = "Pine Road Trucking LLC (MC 223344, DOT 3344556), truck 101"
+    assert loads_tab.column("Carrier") == [hauls]
 
 
 @pytest.mark.postgres

@@ -7,6 +7,7 @@
         worksheet: Loads                           # default: the first tab
         layout: tender_full                        # or dispatcher_board, or `columns: [...]`
         credentials_env: GOOGLE_APPLICATION_CREDENTIALS   # path to a service-account JSON
+        fleet_worksheet: Fleet                     # the fleet's tab (DISPATCH_FLEET_SOURCE=storage)
 
 Share the spreadsheet with the service account's email. Only the `spreadsheets`
 scope is requested.
@@ -14,6 +15,10 @@ scope is requested.
 Each load is one row: the visible columns of the layout plus system columns
 (`load_id`, `version`, `updated_at`, `data`); see `sheets_layout`. Columns are found
 by header, so people may reorder them and add their own; their cells are kept.
+
+With DISPATCH_FLEET_SOURCE=storage the fleet is the "Fleet" tab of the same spreadsheet,
+made on the first save (`dispatch-spike fleet import`): a row per truck with its client
+carrier and driver, which people may edit; see `sheets_fleet`.
 
 Sheets has no transactions: the version check narrows the race between two writers
 but cannot close it. Writes in one process are serialized; run one worker per sheet.
@@ -26,12 +31,15 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from pydantic import ValidationError
 
+from dispatch.adapters.storage.sheets_fleet import HEADERS as FLEET_HEADERS
+from dispatch.adapters.storage.sheets_fleet import FleetGrid, read_fleet
 from dispatch.adapters.storage.sheets_layout import SYSTEM_COLUMNS, Layout, layout_from
 from dispatch.domain import Load
 from dispatch.domain.models import utcnow
@@ -43,6 +51,7 @@ from dispatch.ports.base import (
     Port,
     ProviderUnavailableError,
 )
+from dispatch.ports.fleet import Fleet, FleetKind, FleetRecord, fleet_key
 from dispatch.ports.storage import LoadQuery
 from dispatch.registry import register
 
@@ -90,7 +99,9 @@ class GoogleSheetsLoadRepository:
         columns: list[dict[str, str]] | None = None,
         credentials_env: str = "GOOGLE_APPLICATION_CREDENTIALS",
         value_input: str = "RAW",  # RAW keeps ZIPs like 02780 and ids as text
+        fleet_worksheet: str = "Fleet",
         sheet: Worksheet | None = None,  # an open worksheet (tests)
+        fleet_sheet: Worksheet | None = None,  # an open fleet tab (tests)
         retry_delays: tuple[float, ...] = (1.0, 2.0, 4.0),
     ) -> None:
         self.tenant_id = tenant_id
@@ -101,10 +112,16 @@ class GoogleSheetsLoadRepository:
         if sheet is None and not self.spreadsheet_id:
             raise ValueError("gsheets: set spreadsheet_id or spreadsheet_id_env")
         self.worksheet_name = worksheet
+        if worksheet is not None and worksheet == fleet_worksheet:
+            raise ValueError(f"gsheets: the loads and the fleet need tabs of their own, not "
+                             f"both {worksheet!r}")  # fmt: skip
+        self.fleet_worksheet = fleet_worksheet
         self.credentials_env = credentials_env
         self.value_input = value_input.upper()
         self.retry_delays = retry_delays
         self._sheet = sheet
+        self._fleet_sheet = fleet_sheet
+        self._book: Any = None  # the gspread Spreadsheet, once opened
         self._lock = threading.Lock()
 
     # --- port ------------------------------------------------------------------------
@@ -117,6 +134,50 @@ class GoogleSheetsLoadRepository:
 
     async def find(self, query: LoadQuery) -> list[Load]:
         return await asyncio.to_thread(self._locked, self._find, query)
+
+    # --- the fleet (DISPATCH_FLEET_SOURCE=storage) ----------------------------------------
+
+    async def fleet(self) -> Fleet:
+        return await asyncio.to_thread(self._locked, self._fleet)
+
+    async def save_fleet_record(self, record: FleetRecord) -> FleetRecord:
+        return await asyncio.to_thread(self._locked, self._save_fleet_record, record)
+
+    async def remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        return await asyncio.to_thread(self._locked, self._remove_fleet_record, kind, record_id)
+
+    def _fleet(self) -> Fleet:
+        tab = self._fleet_tab(create=False)
+        if tab is None:
+            return Fleet()
+        fleet = read_fleet(self._values(tab), self.tenant_id).fleet()
+        problems = [f"{self.fleet_worksheet} tab, {p}" for p in fleet.problems]
+        return fleet.model_copy(update={"problems": problems})
+
+    def _save_fleet_record(self, record: FleetRecord) -> FleetRecord:
+        kind = fleet_key(record)[0]
+        if record.tenant_id != self.tenant_id:
+            raise ValueError(f"{kind} belongs to tenant {record.tenant_id!r}")
+        self._change_fleet(lambda grid: grid.save(record))
+        return record
+
+    def _remove_fleet_record(self, kind: FleetKind, record_id: str) -> bool:
+        return self._change_fleet(lambda grid: grid.remove(kind, record_id))
+
+    def _change_fleet(self, change: Callable[[FleetGrid], T]) -> T:
+        tab = self._fleet_tab(create=True)
+        assert tab is not None
+        grid = FleetGrid(self._values(tab), self.tenant_id, utcnow().isoformat())
+        result = change(grid)
+        update, append = grid.writes()
+        width = len(grid.rows[0])
+        for row, cells in update:
+            self._call(tab.update, values=[cells], range_name=f"{a1(row, 1)}:{a1(row, width)}",
+                       value_input_option=self.value_input)  # fmt: skip
+        for cells in append:
+            self._call(tab.append_row, cells, value_input_option=self.value_input,
+                       table_range="A1")  # fmt: skip
+        return result
 
     # --- implementation --------------------------------------------------------------
 
@@ -198,33 +259,76 @@ class GoogleSheetsLoadRepository:
     def _open(self) -> Worksheet:
         import gspread
 
+        book = self._spreadsheet()
+        with self._google_errors():
+            try:
+                if self.worksheet_name:
+                    return self._call(book.worksheet, self.worksheet_name)
+                return self._call(lambda: book.sheet1)
+            except gspread.exceptions.WorksheetNotFound as exc:
+                raise NotFoundError(f"the spreadsheet has no tab {self.worksheet_name!r}") from exc
+
+    def _fleet_tab(self, *, create: bool) -> Worksheet | None:
+        """The fleet's tab; made when `create` and it is not there, else None."""
+        if self._fleet_sheet is None:
+            import gspread
+
+            book = self._spreadsheet()
+            with self._google_errors():
+                try:
+                    self._fleet_sheet = self._call(book.worksheet, self.fleet_worksheet)
+                except gspread.exceptions.WorksheetNotFound:
+                    if not create:
+                        return None
+                    self._fleet_sheet = self._call(
+                        book.add_worksheet, title=self.fleet_worksheet, rows=100,
+                        cols=max(26, len(FLEET_HEADERS)),
+                    )  # fmt: skip
+        return self._fleet_sheet
+
+    def _spreadsheet(self) -> Any:
+        if self._book is None:
+            import gspread
+
+            if not self.spreadsheet_id:
+                raise ValueError("gsheets: set spreadsheet_id or spreadsheet_id_env")
+            client = gspread.service_account(filename=self._key_path(), scopes=SCOPES)
+            with self._google_errors():
+                self._book = self._call(client.open_by_key, self.spreadsheet_id)
+        return self._book
+
+    def _key_path(self) -> str:
         path = os.environ.get(self.credentials_env)
         if not path:
             raise ValueError(
                 f"environment variable {self.credentials_env} is not set "
                 "(path to a Google service-account JSON key)"
             )
-        client = gspread.service_account(filename=path, scopes=SCOPES)
+        return path
+
+    @contextmanager
+    def _google_errors(self) -> Iterator[None]:
+        """Google's refusals as the port's errors, with what a person should do."""
+        import gspread
+
         try:
-            spreadsheet = self._call(client.open_by_key, self.spreadsheet_id)
-            if self.worksheet_name:
-                return self._call(spreadsheet.worksheet, self.worksheet_name)
-            return self._call(lambda: spreadsheet.sheet1)
+            yield
         except PermissionError as exc:  # gspread's answer to a 403 on open_by_key
-            raise AuthenticationError(refused(exc.__cause__ or exc, path)) from exc
+            raise AuthenticationError(refused(exc.__cause__ or exc, self._key_path())) from exc
         except gspread.exceptions.SpreadsheetNotFound as exc:
-            raise NotFoundError(not_found(str(self.spreadsheet_id), path)) from exc
-        except gspread.exceptions.WorksheetNotFound as exc:
-            raise NotFoundError(f"the spreadsheet has no tab {self.worksheet_name!r}") from exc
+            raise NotFoundError(not_found(str(self.spreadsheet_id), self._key_path())) from exc
         except gspread.exceptions.APIError as exc:
             if exc.response.status_code in (401, 403):
-                raise AuthenticationError(refused(exc, path)) from exc
+                raise AuthenticationError(refused(exc, self._key_path())) from exc
             raise
+
+    def _values(self, tab: Worksheet) -> list[list[str]]:
+        return [[str(c) for c in r] for r in self._call(tab.get_all_values)]
 
     def _read(self) -> tuple[list[list[str]], dict[str, int]]:
         """All rows (1-based: rows[0] is the header) and header → column index.
         Adds missing layout and system columns to the header."""
-        rows = [[str(c) for c in r] for r in self._call(self.sheet.get_all_values)]
+        rows = self._values(self.sheet)
         header = list(rows[0]) if rows else []
         missing = [h for h in self.layout.headers if h not in header]
         if missing:
@@ -291,7 +395,8 @@ class GoogleSheetsLoadRepository:
     def __repr__(self) -> str:
         return (
             f"GoogleSheetsLoadRepository(spreadsheet_id={self.spreadsheet_id!r}, "
-            f"worksheet={self.worksheet_name!r}, tenant_id={self.tenant_id!r})"
+            f"worksheet={self.worksheet_name!r}, fleet_worksheet={self.fleet_worksheet!r}, "
+            f"tenant_id={self.tenant_id!r})"
         )
 
 

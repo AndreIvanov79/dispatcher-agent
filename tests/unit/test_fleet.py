@@ -134,8 +134,13 @@ def test_the_providers_carry_the_fleet_and_storage_must_keep_one() -> None:
     assert fleet_source(config, memory) is memory
     sheet = {"provider": "gsheets", "options": {"sheet": FakeWorksheet(), "retry_delays": ()}}
     sheets = build_providers(make_config(storage=sheet)).storage
-    with pytest.raises(ValueError, match="keeps no fleet"):
-        fleet_source(config, sheets)
+    assert fleet_source(config, sheets) is sheets  # its Fleet tab
+
+    class LoadsOnly:  # a storage of someone's that keeps loads and nothing else
+        async def get(self, load_id: str) -> None: ...
+
+    with pytest.raises(ValueError, match="the LoadsOnly storage keeps no fleet"):
+        fleet_source(config, LoadsOnly())  # type: ignore[arg-type]
 
 
 async def test_the_cli_imports_the_config_fleet_and_shows_it(

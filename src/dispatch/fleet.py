@@ -28,7 +28,22 @@ def truck_id(unit: str) -> str:
     return f"tr_{_slug(unit)}"
 
 
-def _address(place: str | None) -> Address | None:
+def carrier_id(mc: str) -> str:
+    return f"cr_mc{mc}"
+
+
+def driver_id(unit: str) -> str:
+    """The driver of a unit, as the config gives it (one driver per truck)."""
+    return f"dr_{_slug(unit)}"
+
+
+def slug_id(prefix: str, name: str) -> str:
+    """An id from a name, for a record that has no number to go by."""
+    return f"{prefix}_{_slug(name)}"
+
+
+def home_address(place: str | None) -> Address | None:
+    """A home base from "City, ST"; None if it does not read as one."""
     found = split_city_state(place) if place else None
     return Address(city=found[0], state=found[1]) if found else None
 
@@ -40,7 +55,7 @@ class ConfigFleet:
         settings, tenant = config.fleet, config.tenant_id
         carriers = [
             Carrier(
-                id=f"cr_mc{c.mc}",
+                id=carrier_id(c.mc),
                 tenant_id=tenant,
                 mc_number=c.mc,
                 dot_number=c.dot,
@@ -55,7 +70,7 @@ class ConfigFleet:
             driver = None
             if person is not None:
                 driver = Driver(
-                    id=f"dr_{_slug(t.unit)}",
+                    id=driver_id(t.unit),
                     tenant_id=tenant,
                     name=person.name,
                     telegram_chat_id=str(person.telegram_id) if person.telegram_id else None,
@@ -69,9 +84,9 @@ class ConfigFleet:
                     unit_number=t.unit,
                     equipment=t.equipment,
                     equipment_length_ft=t.length_ft,
-                    home_base=_address(t.home),
+                    home_base=home_address(t.home),
                     eld_vehicle_id=t.eld_vehicle_id,
-                    carrier_id=f"cr_mc{t.carrier_mc}",
+                    carrier_id=carrier_id(t.carrier_mc),
                     driver_id=driver.id if driver else None,
                     max_deadhead_miles=t.max_deadhead_miles,
                     min_rpm=t.min_rpm,
@@ -107,10 +122,13 @@ def fleet_source(config: TenantConfig, storage: LoadRepository) -> FleetSource:
 async def import_fleet(config: TenantConfig, store: FleetStore) -> Counter[str]:
     """Copy the config's fleet (the tenant YAML, people from .env) into the main
     storage. Records keep their ids: saved again they are updated; records the config
-    does not have are left as they are. Returns how many of each kind were saved."""
+    does not have are left as they are. Returns how many of each kind were saved.
+
+    Trucks go first: a spreadsheet then writes each client and driver into the rows of
+    their trucks, in the config's order."""
     fleet = await ConfigFleet(config).fleet()
     saved: Counter[str] = Counter()
-    records: list[FleetRecord] = [*fleet.carriers, *fleet.drivers, *fleet.trucks]
+    records: list[FleetRecord] = [*fleet.trucks, *fleet.carriers, *fleet.drivers]
     for record in records:
         await store.save_fleet_record(record)
         saved[fleet_key(record)[0]] += 1
@@ -133,4 +151,4 @@ def fleet_lines(fleet: Fleet) -> list[str]:
     if strays := [t for t in fleet.trucks if t.carrier_id not in known]:
         lines.append("No client carrier:")
         lines += [f"  {t.label()}" for t in strays]
-    return lines
+    return lines + [f"⚠️ {problem}" for problem in fleet.problems]

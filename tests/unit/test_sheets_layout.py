@@ -8,6 +8,7 @@ import pytest
 from dispatch.adapters.storage.sheets_layout import PRESETS, SYSTEM_COLUMNS, layout_from, to_12h
 from dispatch.domain import (
     Address,
+    BookedCarrier,
     Direction,
     EquipmentType,
     Facility,
@@ -17,6 +18,7 @@ from dispatch.domain import (
     Stop,
     StopType,
     TimeWindow,
+    TruckAssignment,
 )
 
 
@@ -95,6 +97,27 @@ def test_an_empty_load_gives_blank_cells() -> None:
     row = PRESETS["tender_full"].values(Load(tenant_id="t", direction=Direction.BROKERED))
     visible = {k: v for k, v in row.items() if k not in SYSTEM_COLUMNS}
     assert set(visible.values()) == {"", "new"}
+
+
+def test_the_carrier_column_shows_who_hauls_the_load() -> None:
+    layout = layout_from(None, [{"header": "Carrier", "value": "carrier"},
+                                {"header": "Truck", "value": "truck"}])  # fmt: skip
+    brokered = full_load()
+    assert layout.values(brokered)["Carrier"] == ""  # not booked yet
+    booked = BookedCarrier(name="Quill Freight", mc_number="123456", dot_number="7654321",
+                           rate=Decimal("2100"))  # fmt: skip
+    row = layout.values(brokered.model_copy(update={"carrier": booked}))
+    assert (row["Carrier"], row["Truck"]) == ("Quill Freight (MC 123456, DOT 7654321)", "")
+    ours = brokered.model_copy(update={
+        "direction": Direction.CARRIER,
+        "carrier": BookedCarrier(name="Pine Road", mc_number="223344", rate=Decimal("1850")),
+        "truck": TruckAssignment(truck_id="tr_101", unit_number="101", carrier_mc="223344"),
+    })  # fmt: skip
+    row = layout.values(ours)
+    assert (row["Carrier"], row["Truck"]) == ("Pine Road (MC 223344), truck 101", "101")
+    # without a carrier snapshot the truck still shows
+    by_phone = ours.model_copy(update={"carrier": None})
+    assert layout.values(by_phone)["Carrier"] == "truck 101"
 
 
 def test_custom_columns() -> None:

@@ -560,6 +560,11 @@ class Worker:
                 f"\nYou are {escape(driver.name)}, truck {escape(units)}: "
                 "load instructions come here."
             )
+        elif self.config.fleet.source == "storage" and self.config.storage.provider == "gsheets":
+            reply += (
+                "\nAsk your admin to add it to .env (DISPATCHERS, Name:id) for a dispatcher, "
+                "or to the Fleet tab of the spreadsheet (Driver, Driver Telegram id) for a driver."
+            )
         else:
             reply += (
                 "\nAsk your admin to add it to .env: DISPATCHERS (Name:id) for a dispatcher, "
@@ -597,9 +602,10 @@ class Worker:
         fleet = await self._fleet()
         truck = fleet.truck(request.unit) if fleet else None
         if truck is None:
-            await self.bot.send_message(
-                chat, escape(f"No truck {request.unit} in the fleet: /fleet lists them.")
-            )
+            reply = f"No truck {request.unit} in the fleet: /fleet lists them."
+            if fleet and fleet.problems:
+                reply += " Some rows of the fleet could not be read: /fleet names them."
+            await self.bot.send_message(chat, escape(reply))
             return
         by_eld = request.place is None
         if request.place is None:
@@ -803,7 +809,7 @@ class Worker:
         if await self._dispatcher(message, "Only dispatchers can see the fleet.") is None:
             return
         fleet = await self._fleet()
-        if fleet is None or not fleet.trucks:
+        if fleet is None or not (fleet.trucks or fleet.problems):
             await self.bot.send_message(
                 message["chat"]["id"], escape("No trucks in the fleet yet.")
             )
@@ -827,6 +833,7 @@ class Worker:
                     else "⚪ busy"
                 )
                 lines.append(f"  {escape(truck.label())}: {who}; {where}")
+        lines += [f"⚠️ {escape(problem)}" for problem in fleet.problems]
         await self.bot.send_message(message["chat"]["id"], "\n".join(lines))
 
     async def handle_offer_command(

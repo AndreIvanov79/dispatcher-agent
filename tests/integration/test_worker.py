@@ -32,6 +32,7 @@ from dispatch.ports.storage import LoadQuery
 from dispatch.runtime_langchain.scripted import offline_model_factory, scripted_model
 from dispatch.worker import OFFSET_COUNTER, START_COUNTER, Worker
 from tests.conftest import DRIVER_MIKE, FLEET, fixture_text, make_config, make_email
+from tests.sheets_fake import FakeWorksheet
 from tests.telegram_fake import TOKEN, FakeTelegram
 
 ANNA, BORIS, STRANGER = 1001, 1002, 9999
@@ -1122,3 +1123,32 @@ async def test_start_knows_our_drivers(tmp_path: Path, monkeypatch: pytest.Monke
     async with make_world(tmp_path, monkeypatch, fleet=FLEET) as world:
         (mike,) = await replies(world, (DRIVER_MIKE, "/start"))
         assert "You are Mike, truck 101: load instructions come here." in mike
+
+
+async def test_a_fleet_in_google_sheets_names_the_rows_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tab = FakeWorksheet([
+        ["Unit", "Equipment", "Client", "MC", "Driver"],
+        ["101", "Dry van", "Pine Road", "223344", "Mike"],
+        ["102", "Box truck", "Pine Road", "223344", "Lena"],
+    ])  # fmt: skip
+    sheets = {"sheet": FakeWorksheet(), "fleet_sheet": tab, "retry_delays": ()}
+    async with make_world(
+        tmp_path, monkeypatch, storage={"provider": "gsheets", "options": sheets},
+        fleet={"source": "storage"},
+    ) as world:  # fmt: skip
+        listing, no_truck, stranger = await replies(
+            world, (ANNA, "/fleet"), (ANNA, "/free 102 Atlanta, GA"), (STRANGER, "/start")
+        )
+        assert listing.splitlines() == [
+            "<b>Pine Road</b> (MC 223344)",
+            "  truck 101 (Dry van): Mike (no Telegram); ⚪ busy",
+            "⚠️ Fleet tab, row 3, Equipment: 'Box truck' is not one of Dry van, Reefer, "
+            "Flatbed, Step deck, Power only, Other equipment; the row is left out",
+        ]
+        assert no_truck == (
+            "No truck 102 in the fleet: /fleet lists them. Some rows of the fleet could not "
+            "be read: /fleet names them."
+        )
+        assert "the Fleet tab of the spreadsheet (Driver, Driver Telegram id)" in stranger

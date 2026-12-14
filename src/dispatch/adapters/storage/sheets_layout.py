@@ -77,6 +77,16 @@ def _money(value: object) -> str:
     return f"{value:.2f}" if value is not None else ""
 
 
+def _carrier(ld: Load) -> str:
+    """Who hauls it, once booked: the carrier ("Name (MC …, DOT …)"), and for a load one of
+    our trucks hauls (direction carrier) the truck as well."""
+    who = ld.carrier.label() if ld.carrier else ""
+    if ld.truck is None:
+        return who
+    truck = f"truck {ld.truck.unit_number}"
+    return f"{who}, {truck}" if who else truck
+
+
 ValueFn = Callable[[Load], str]
 
 
@@ -107,7 +117,8 @@ VALUES: dict[str, ValueFn] = {
     "shipment_id": lambda ld: ld.refs.shipment_id or "",
     "status": lambda ld: ld.status.value,
     "customer": lambda ld: ld.customer_name or "",
-    "carrier": lambda ld: "",  # the booked carrier arrives with booking (phase 2)
+    "carrier": _carrier,
+    "truck": lambda ld: ld.truck.unit_number if ld.truck else "",
     "assigned_dispatcher": lambda ld: ld.assigned_dispatcher or "",
     "response_required_by": lambda ld: (
         ld.response_required_by.strftime("%m/%d/%Y %H:%M:%S") if ld.response_required_by else ""

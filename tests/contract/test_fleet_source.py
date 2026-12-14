@@ -1,9 +1,9 @@
 """Contract every fleet source must pass (DISPATCH_FLEET_SOURCE).
 
 `config` (trucks in the tenant YAML, people from .env) and `storage` (the main database:
-memory, SQLite, Postgres, filled by `dispatch-spike fleet import`) must give the worker
-and the flows the same snapshot. The storage also keeps changes, and refuses a unit or
-an MC number twice.
+memory, SQLite, Postgres, the Fleet tab of Google Sheets; filled by `dispatch-spike fleet
+import`) must give the worker and the flows the same snapshot. The storage also keeps
+changes, and refuses a unit or an MC number twice.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from dispatch.ports.base import ConflictError, Port
 from dispatch.ports.fleet import Fleet, FleetSource, FleetStore
 from dispatch.registry import create_adapter
 from tests.conftest import DRIVER_MIKE, FLEET, make_config
+from tests.sheets_fake import FakeWorksheet
 
 TENANT, OTHER = "fleet-contract", "fleet-contract-other"
 POSTGRES_URL = os.environ.get("DISPATCH_TEST_POSTGRES_URL")
@@ -35,6 +36,7 @@ POSTGRES = pytest.param(
     ],
 )
 CONFIG = make_config(tenant_id=TENANT, fleet=FLEET)
+SHEETS: dict[Path, tuple[FakeWorksheet, FakeWorksheet]] = {}  # a test's spreadsheet: two tabs
 
 
 def open_store(kind: str, tmp_path: Path, tenant: str = TENANT) -> FleetStore:
@@ -43,6 +45,9 @@ def open_store(kind: str, tmp_path: Path, tenant: str = TENANT) -> FleetStore:
         options = {"path": str(tmp_path / "loads.sqlite")}
     elif kind == "postgres":
         options = {"url": POSTGRES_URL}
+    elif kind == "gsheets":
+        loads, fleet = SHEETS.setdefault(tmp_path, (FakeWorksheet(), FakeWorksheet()))
+        options = {"sheet": loads, "fleet_sheet": fleet, "retry_delays": ()}
     repo = create_adapter(
         Port.STORAGE, ProviderConfig(provider=kind, options=options), tenant_id=tenant
     )
@@ -51,7 +56,7 @@ def open_store(kind: str, tmp_path: Path, tenant: str = TENANT) -> FleetStore:
     return store
 
 
-@pytest.fixture(params=["config", "memory", "sqlite", POSTGRES])
+@pytest.fixture(params=["config", "memory", "sqlite", "gsheets", POSTGRES])
 async def source(request: pytest.FixtureRequest, tmp_path: Path) -> FleetSource:
     if request.param == "config":
         return ConfigFleet(CONFIG)

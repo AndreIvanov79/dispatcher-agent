@@ -17,6 +17,9 @@ class Fleet(BaseModel):
     carriers: list[Carrier] = Field(default_factory=list)
     trucks: list[Truck] = Field(default_factory=list)
     drivers: list[Driver] = Field(default_factory=list)
+    # rows of the source that could not be read (a Sheets tab people type into), left
+    # out of the lists above: /fleet and `dispatch-spike fleet show` name them
+    problems: list[str] = Field(default_factory=list)
 
     def truck(self, ref: str) -> Truck | None:
         """A truck by its id or unit number (case ignored, `#` allowed)."""
