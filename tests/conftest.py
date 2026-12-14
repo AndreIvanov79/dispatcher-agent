@@ -9,6 +9,7 @@ import pytest
 
 from dispatch.config import TenantConfig
 from dispatch.ports.mail import MailMessage
+from dispatch.testing.boards import SAVANNAH_FLEET
 
 TESTS = Path(__file__).parent
 FIXTURES = TESTS / "fixtures"
@@ -72,14 +73,7 @@ def make_config(**overrides: Any) -> TenantConfig:
 DRIVER_MIKE, DRIVER_LENA = 3001, 3002
 FLEET: dict[str, Any] = {
     "carriers": [{"mc": "223344", "dot": "3344556"}, {"mc": "334455"}],
-    "trucks": [
-        {"unit": "101", "carrier_mc": "223344", "equipment": "V", "length_ft": 53,
-         "home": "Savannah, GA", "eld_vehicle_id": "veh-101", "eld_driver_id": "drv-101"},
-        {"unit": "102", "carrier_mc": "223344", "equipment": "R", "length_ft": 53,
-         "home": "Atlanta, GA", "eld_vehicle_id": "veh-102", "min_rpm": 2.5},
-        {"unit": "201", "carrier_mc": "334455", "equipment": "F", "length_ft": 48,
-         "max_deadhead_miles": 100, "avoid_states": ["fl"]},
-    ],
+    "trucks": SAVANNAH_FLEET["trucks"],  # the seeded board's fleet
     "carrier_names": {"223344": "Pine Road Trucking LLC", "334455": "Delta Owner Ops"},
     "drivers": [
         {"name": "Mike", "telegram_id": DRIVER_MIKE, "unit": "101"},

@@ -4,13 +4,15 @@
     intake:      classification accuracy on the labelled emails
     negotiation: the negotiation agent's move on each case against the rules' next step
                  (counters and bookings blocked by policy: nothing leaves)
+    truck_dispatch: the dispatch agent's list for a free truck on the seeded board
+                 against the rules' shortlist (`truck_dispatch.judge_picks`)
 
 A case with "render": "screenshot" or "scan" feeds the fixture text as a picture (an
 image attachment, or an image-only PDF), so the image path is measured too: the
 model reads it when `reads_images` is set, local OCR otherwise.
 
-Each extraction and intake case is one model call, a negotiation case one agent run
-(a few calls), billed by the provider. `offline` runs the same wiring
+Each extraction and intake case is one model call, a negotiation or truck dispatch case
+one agent run (a few calls), billed by the provider. `offline` runs the same wiring
 with scripted models (only template emails can be extracted offline).
 """
 
@@ -28,8 +30,16 @@ from typing import Annotated, Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
-from dispatch.config import AgentRuntime, NegotiationSettings, ProviderConfig, TenantConfig
+from dispatch.config import (
+    AgentRuntime,
+    FleetSettings,
+    NegotiationSettings,
+    ProviderConfig,
+    TenantConfig,
+    TruckDispatchSettings,
+)
 from dispatch.domain import (
+    Availability,
     BookedCarrier,
     Direction,
     Load,
@@ -54,6 +64,8 @@ from dispatch.ports.base import Port
 from dispatch.ports.mail import Attachment, MailMessage
 from dispatch.runtime_anthropic.client import make_client
 from dispatch.runtime_langchain.models import build_chat_model
+from dispatch.testing.boards import SAVANNAH_FLEET, seeded_board
+from dispatch.truck_dispatch import judge_picks, make_shortlist, proposed
 
 EVALS_DIR = Path("tests/evals")
 TARGET = 0.95
@@ -266,8 +278,9 @@ def negotiation_cases(tenant_id: str) -> list[tuple[str, Load]]:
     return cases
 
 
-class _NegotiationState(TypedDict, total=False):
+class _AgentState(TypedDict, total=False):
     load_id: str
+    availability_id: str
     claude_runs: Annotated[dict[str, Any], merge_runs]
     claude_decisions: Annotated[dict[str, Any], merge_runs]
 
@@ -331,7 +344,7 @@ async def eval_negotiation(
             into.append(result)
             return {}
 
-        graph: StateGraph[Any] = StateGraph(_NegotiationState)
+        graph: StateGraph[Any] = StateGraph(_AgentState)
         step = AgentStep(tender.NEGOTIATION, tender.negotiation_task, finish)
         steps.add(graph, step, lambda state: END, [END])
         graph.add_edge(START, "negotiation")
@@ -351,16 +364,168 @@ async def eval_negotiation(
     return report
 
 
-def print_recorded(entries: list[AuditEntry], *, days: int = 30, shown: int = 10) -> Counter[str]:
-    """Verdicts the rules gave the negotiation agent on live loads (audit
-    `negotiation.judged`), and the latest moves that were not right."""
+# --- truck dispatch: the agent's list against the rules' shortlist -----------------------
+
+TRUCK_EVAL_NOW = datetime(2026, 12, 12, 15, tzinfo=UTC)  # the seeded loads pick up 12/14
+MORNING = datetime(2026, 12, 14, 13, tzinfo=UTC)  # 08:00 in Savannah
+
+
+@dataclass(frozen=True)
+class TruckCase:
+    name: str
+    unit: str
+    place: str = "Savannah, GA"
+    available_from: datetime = MORNING
+    settings: dict[str, Any] = field(default_factory=dict)  # truck_dispatch settings
+    ports: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # providers
+
+
+def truck_dispatch_cases() -> list[TruckCase]:
+    """A truck of the seeded board's fleet marked free, each case a situation the rules
+    decide one way. The expected list is not written here: it is the rules' shortlist."""
+    tired = [{"provider": "mock", "options": {"hos": {"drv-101": {"drive": 60}}}}]
+    return [
+        TruckCase("van_in_savannah", "101"),
+        TruckCase("flatbed_with_limits", "201"),
+        TruckCase("reefer_with_no_loads", "102"),
+        TruckCase("driver_out_of_hours", "101", ports={"eld": tired}),
+        TruckCase(
+            "free_late_at_night", "101", available_from=datetime(2026, 12, 14, 22, tzinfo=UTC)
+        ),
+        TruckCase("higher_minimum_rate", "101", settings={"min_rpm": 2.6}),
+        TruckCase(
+            "reloads_weigh_more", "101", settings={"reload_points": 10, "reload_points_max": 40}
+        ),
+        TruckCase("no_market_rates", "101", ports={"rates": []}),
+        TruckCase("free_in_brunswick", "101", place="Brunswick, GA"),
+    ]
+
+
+def _truck_case_config(config: TenantConfig, case: TruckCase) -> TenantConfig:
+    """The tenant's agent models on the case's fleet, board and settings (in memory)."""
+    ports: dict[str, list[dict[str, Any]]] = {
+        "loadboard": [seeded_board()],
+        "rates": [{"provider": "mock"}],
+        "vetting": [{"provider": "mock"}],
+        **case.ports,
+    }
+    providers = {Port(port): [ProviderConfig.model_validate(p) for p in entries]
+                 for port, entries in ports.items() if entries}  # fmt: skip
+    return config.model_copy(update={
+        "storage": ProviderConfig(provider="memory"), "providers": providers,
+        "fleet": FleetSettings.model_validate(SAVANNAH_FLEET),
+        "truck_dispatch": TruckDispatchSettings(mode="agent", **case.settings),
+    })  # fmt: skip
+
+
+async def eval_truck_dispatch(
+    config: TenantConfig,
+    *,
+    runtime: AgentRuntime | None = None,
+    offline: bool = False,
+    model_factory: Callable[[str], Any] | None = None,
+) -> Report:
+    """The dispatch agent on the tenant's model, one run per case, judged by the rules'
+    shortlist (`dispatch.truck_dispatch.judge_picks`). Nothing leaves: its tools only
+    read the loads and take its list."""
+    from dispatch.availability import MemoryAvailabilities
+    from dispatch.flows.agent_steps import AgentResult, AgentStep, AgentSteps
+    from dispatch.flows.truck_graph import TRUCK_DISPATCH, truck_dispatch_task
+    from dispatch.infra.audit import MemoryAuditLog
+    from dispatch.infra.idempotency import MemoryIdempotencyStore, Outbox
+    from dispatch.registry import build_providers
+    from dispatch.tools.catalog import build_tools
+
+    chosen = runtime or config.runtime_for(TRUCK_DISPATCH.name)
+    if offline:
+        from dispatch.runtime_langchain.scripted import offline_model_factory
+        from dispatch.testing.fake_anthropic import FakeAnthropicAPI
+
+        fake = FakeAnthropicAPI().client()
+        models: Any = model_factory or offline_model_factory
+        client: Any = lambda: fake  # noqa: E731
+    else:
+        models = model_factory or (lambda name: build_chat_model(config.langchain.model_for(name)))
+        client = lambda: make_client(config.anthropic)  # noqa: E731
+    report = Report()
+    for case in truck_dispatch_cases():
+        case_config = _truck_case_config(config, case)
+        tenant = case_config.tenant_id
+        providers = build_providers(case_config)
+        try:
+            assert providers.fleet is not None
+            fleet = await providers.fleet.fleet()
+            free = Availability(tenant_id=tenant, truck_id=f"tr_{case.unit}",
+                                unit_number=case.unit, place=case.place,
+                                available_from=case.available_from)  # fmt: skip
+            rules = await make_shortlist(providers, case_config.truck_dispatch, fleet, free,
+                                         now=TRUCK_EVAL_NOW)  # fmt: skip
+        except Exception as exc:
+            report.cases.append(CaseResult(case.name, error=f"{type(exc).__name__}: {exc}"))
+            continue
+        store = MemoryAvailabilities()
+        store.open_availability(free)
+        store.set_availability_extra(tenant, free.id, {"shortlist": rules.model_dump(mode="json")})
+        idempotency = MemoryIdempotencyStore()
+        audit = MemoryAuditLog()
+        outbox = Outbox(idempotency, audit, tenant)
+        tools = build_tools(providers, case_config, TRUCK_DISPATCH.tools, outbox=outbox,
+                            availabilities=store)  # fmt: skip
+        steps = AgentSteps(config=case_config, runtimes={TRUCK_DISPATCH.name: chosen},
+                           tools={t.name: t for t in tools}, model_factory=models,
+                           claude_client=client, audit=audit, idempotency=idempotency)  # fmt: skip
+        results: list[AgentResult] = []
+
+        async def finish(state: Any, result: AgentResult, into: list[AgentResult] = results) -> Any:
+            into.append(result)
+            return {}
+
+        graph: StateGraph[Any] = StateGraph(_AgentState)
+        step = AgentStep(TRUCK_DISPATCH, truck_dispatch_task, finish, subject="availability_id")
+        steps.add(graph, step, lambda state: END, [END])
+        graph.add_edge(START, TRUCK_DISPATCH.name)
+        try:
+            await graph.compile().ainvoke(
+                {"availability_id": free.id},
+                {"configurable": {"thread_id": f"eval:{case.name}"}},
+            )
+            (result,) = results
+        except Exception as exc:  # one bad case must not hide the others
+            report.cases.append(CaseResult(case.name, error=f"{type(exc).__name__}: {exc}"))
+            continue
+        verdict = judge_picks(rules, proposed(result.calls))
+        got = f"{verdict.got} ({verdict.why})" if verdict.why else verdict.got
+        misses: list[tuple[str, Any, Any]] = (
+            [] if verdict.right else [(verdict.verdict, verdict.expected, got)]
+        )
+        report.cases.append(CaseResult(case.name, Score(int(verdict.right), 1, misses)))
+    return report
+
+
+# --- verdicts on live runs (`eval ... --recorded`) -----------------------------------------
+
+RECORDED = {
+    # what: (audit event, who on what, the mode setting, what each entry is about)
+    "negotiation": ("negotiation.judged", "negotiation agent on live loads",
+                    "negotiation.mode", "load"),
+    "truck_dispatch": ("truck_dispatch.judged", "dispatch agent on trucks marked free",
+                       "truck_dispatch.mode", "truck run"),
+}  # fmt: skip
+
+
+def print_recorded(
+    entries: list[AuditEntry], *, days: int = 30, shown: int = 10, what: str = "negotiation"
+) -> Counter[str]:
+    """Verdicts the rules gave an agent on live runs (audit `<what>.judged`), and the
+    latest that were not right."""
+    _, who, setting, about = RECORDED[what]
     since = datetime.now(UTC) - timedelta(days=days)
     recent = [e for e in entries if e.at >= since]
     counts = Counter(str(e.data.get("verdict")) for e in recent)
     right = counts.get("right", 0)
-    print(f"\nnegotiation agent on live loads, last {days} days: {len(recent)} moves judged")
+    print(f"\n{who}, last {days} days: {len(recent)} judged")
     if not recent:
-        print("  none (in `negotiation.mode: rules` the rules move, nothing is judged)")
+        print(f"  none (in `{setting}: rules` the rules decide, nothing is judged)")
         return counts
     print(f"  right {right}/{len(recent)} = {right / len(recent):.1%}")
     for verdict, number in sorted(counts.items()):
@@ -369,6 +534,7 @@ def print_recorded(entries: list[AuditEntry], *, days: int = 30, shown: int = 10
     wrong = [e for e in recent if e.data.get("verdict") != "right"][-shown:]
     for entry in wrong:
         data = entry.data
-        print(f"  {entry.at:%m/%d %H:%M} load {data.get('load_id')}: {data.get('verdict')}, "
-              f"rules: {data.get('expected')}; agent: {data.get('got')}")  # fmt: skip
+        why = f" ({data['why']})" if data.get("why") else ""
+        print(f"  {entry.at:%m/%d %H:%M} {about} {data.get('load_id')}: {data.get('verdict')}, "
+              f"rules: {data.get('expected')}; agent: {data.get('got')}{why}")  # fmt: skip
     return counts

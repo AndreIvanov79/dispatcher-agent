@@ -157,6 +157,8 @@ negotiation:
 # DISPATCH_DRIVER_MESSAGES in .env: `dispatcher` (instructions come to the dispatcher,
 # who forwards them) or `driver` (the bot writes to the driver after an approval).
 truck_dispatch:
+  # rules: the code ranks the loads; agent: the dispatch agent chooses them from the facts
+  # and the rules judge its list (`dispatch-spike eval truck_dispatch`). Bids are the code's.
   mode: rules
   show_rate: false          # does the driver see the rate in the instructions
   max_deadhead_miles: 150

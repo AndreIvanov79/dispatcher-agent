@@ -10,9 +10,10 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from dispatch.adapters.documents.pdf import PdfDocuments
+from dispatch.availability import Availabilities
 from dispatch.config import TenantConfig
 from dispatch.domain import (
     BookedCarrier,
@@ -49,6 +50,7 @@ from dispatch.tools.replies import (
     rate_con_text,
 )
 from dispatch.tools.summaries import load_summary, offers_summary, price_summary, to_json
+from dispatch.truck_dispatch import Shortlist, agent_view
 
 log = logging.getLogger(__name__)
 
@@ -58,8 +60,8 @@ LoadId = Annotated[str, Field(description="Load id, e.g. ld_0123abcd")]
 @dataclass(frozen=True)
 class ToolEnv:
     """What tools are built over: providers, the tenant config and the outbox for
-    the external actions a tool takes besides its own call; where documents are kept
-    and mail about loads is remembered (None: not kept)."""
+    the external actions a tool takes besides its own call; where documents are kept,
+    mail about loads is remembered and trucks marked free are kept (None: not kept)."""
 
     providers: Providers
     config: TenantConfig
@@ -67,6 +69,7 @@ class ToolEnv:
     document_store: LocalDocumentStore | None = None
     renderer: DocumentRenderer | None = None
     mail_links: MailLinks | None = None
+    availabilities: Availabilities | None = None
 
     def render(self) -> DocumentRenderer:
         if self.renderer is not None:
@@ -637,6 +640,75 @@ def _make_vet_carrier(env: ToolEnv) -> ToolFn:
     return vet_carrier
 
 
+# --- a free truck's loads (the dispatch agent) -------------------------------------------
+
+AvailabilityId = Annotated[str, Field(description="The free truck's id, e.g. av_0123abcd")]
+
+
+class ShortlistPick(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    match_id: str = Field(description="The load's match_id from list_candidates")
+    why: str = Field(description="Why this load, in one short sentence for the dispatcher")
+
+
+async def _looked_up(env: ToolEnv, availability_id: str) -> Shortlist:
+    """The loads the code looked up for a truck marked free (kept with the mark)."""
+    store = env.availabilities
+    if store is None:
+        raise ValueError("trucks marked free are not kept here")
+    extra = await asyncio.to_thread(store.availability_extra, env.config.tenant_id,
+                                    availability_id)  # fmt: skip
+    if not extra.get("shortlist"):
+        raise ValueError(f"no loads were looked up for {availability_id}")
+    return Shortlist.model_validate(extra["shortlist"])
+
+
+def _make_list_candidates(env: ToolEnv) -> ToolFn:
+    async def list_candidates(availability_id: AvailabilityId) -> str:
+        """The free truck, its limits and every load the boards gave for it, in no
+        particular order. Each load: lane, pickup and delivery dates, equipment, length,
+        weight, the posted rate, the broker with its MC and what its authority check
+        found, empty miles to the pickup, loaded miles, what it pays and that per loaded
+        mile and all-in (empty miles included), the market's $/mile, when the truck gets
+        to the pickup and whether it makes the pickup and the delivery on the driver's
+        hours, and for some the loads out of the delivery city (reloads). A fact that is
+        missing was not worked out."""
+        shortlist = await _looked_up(env, availability_id)
+        return to_json(agent_view(shortlist, env.config.truck_dispatch.shortlist_size))
+
+    return list_candidates
+
+
+def _make_propose_shortlist(env: ToolEnv) -> ToolFn:
+    async def propose_shortlist(
+        availability_id: AvailabilityId,
+        picks: Annotated[
+            list[ShortlistPick],
+            Field(description="Best first, at most `pick_up_to`; empty when no load fits"),
+        ],
+    ) -> str:
+        """Your list for the dispatcher's card: the loads for this truck, best first,
+        each with why. The bid on each is worked out by code. Call it once."""
+        shortlist = await _looked_up(env, availability_id)
+        size = env.config.truck_dispatch.shortlist_size
+        known = {str(f["match_id"]) for f in shortlist.loads()}
+        ids = [p.match_id for p in picks]
+        if len(ids) > size:
+            raise ValueError(f"at most {size} picks, got {len(ids)}")
+        if len(set(ids)) != len(ids):
+            raise ValueError("a load is picked twice")
+        if unknown := [i for i in ids if i not in known]:
+            raise ValueError(f"no load {', '.join(unknown)} for {availability_id}; "
+                             "use the match_id from list_candidates")  # fmt: skip
+        if not ids:
+            return "Proposed: no load for this truck."
+        return "Proposed for the card: " + ", ".join(f"#{n} {i}" for n, i in
+                                                     enumerate(ids, start=1)) + "."  # fmt: skip
+
+    return propose_shortlist
+
+
 def _make_send_message(env: ToolEnv) -> ToolFn:
     providers = env.providers
 
@@ -688,6 +760,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         ToolSpec("search_loads", Capability.SEARCH_LOADS, False, _make_search_loads),
         ToolSpec("vet_carrier", Capability.CARRIER_VET, False, _make_vet_carrier),
         ToolSpec("send_message", Capability.SEND_MESSAGE, True, _make_send_message),
+        ToolSpec("list_candidates", Capability.LOADS_READ, False, _make_list_candidates),
+        ToolSpec("propose_shortlist", Capability.LOADS_READ, False, _make_propose_shortlist),
     )
 }
 
@@ -706,10 +780,11 @@ def build_tools(
     document_store: LocalDocumentStore | None = None,
     renderer: DocumentRenderer | None = None,
     mail_links: MailLinks | None = None,
+    availabilities: Availabilities | None = None,
 ) -> list[Tool]:
     """Tools in the given order, skipping those no configured provider can serve."""
     env = ToolEnv(providers, config, outbox or Outbox(tenant_id=config.tenant_id),
-                  document_store, renderer, mail_links)  # fmt: skip
+                  document_store, renderer, mail_links, availabilities)  # fmt: skip
     caps = providers.capabilities()
     tools: list[Tool] = []
     for name in names:

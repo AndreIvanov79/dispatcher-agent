@@ -20,6 +20,7 @@ from dispatch.intake import triage_by_rules
 from dispatch.offers import read_by_template
 
 _LOAD_ID = re.compile(r"\bld_[0-9a-f]+\b")
+_TRUCK_ID = re.compile(r"\bav_[0-9a-f]+\b")
 
 
 @dataclass(frozen=True)
@@ -47,9 +48,9 @@ Scenario = Callable[[list[Turn]], Action]
 Extractor = Callable[[str], dict[str, Any]]
 
 
-def _load_id(turns: list[Turn]) -> str:
+def _load_id(turns: list[Turn], pattern: re.Pattern[str] = _LOAD_ID) -> str:
     for turn in turns:
-        if turn.kind == "user" and (found := _LOAD_ID.search(turn.text)):
+        if turn.kind == "user" and (found := pattern.search(turn.text)):
             return found.group(0)
     raise ValueError("no load id in the conversation")
 
@@ -124,6 +125,58 @@ def negotiation(turns: list[Turn]) -> Action:
     raise ValueError(f"unexpected turn {last.kind}")
 
 
+def fits_truck(load: dict[str, Any], limits: dict[str, Any]) -> bool:
+    """The truck dispatch prompt's limits, read off `list_candidates`."""
+    trailer, length = limits.get("trailer_ft"), load.get("length_ft")
+    weight = load.get("weight_lbs")
+    return (
+        load.get("equipment") == limits["equipment"]
+        and not (trailer and length and length > trailer)
+        and not (weight and weight > limits["max_weight_lbs"])
+        and load.get("delivers_to_state") not in limits["avoid_states"]
+        and (load.get("deadhead_miles") or 0) <= limits["max_deadhead_miles"]
+        and "deadhead_miles" in load
+        and load.get("makes_pickup") is True
+        and load.get("makes_delivery") is True
+        and load.get("broker_authority") in ("authority active", "not checked")
+        and load.get("rpm") is not None
+        and load["rpm"] >= limits["min_rpm"]
+    )
+
+
+def truck_dispatch_by(
+    choose: Callable[[dict[str, Any]], list[dict[str, Any]]],
+) -> Scenario:
+    """A dispatch agent that lists the loads, chooses with `choose` (the view → the
+    loads, best first) and proposes them."""
+
+    def scenario(turns: list[Turn]) -> Action:
+        truck, last = _load_id(turns, _TRUCK_ID), turns[-1]
+        if last.kind == "user":
+            return CallTool("list_candidates", {"availability_id": truck})
+        if last.kind == "tool_result" and last.name == "list_candidates" and not last.is_error:
+            view = json.loads(last.text)
+            chosen = choose(view)[: view["pick_up_to"]]
+            picks = [{"match_id": c["match_id"], "why": _why(c)} for c in chosen]
+            return CallTool("propose_shortlist", {"availability_id": truck, "picks": picks})
+        if last.kind == "tool_result":
+            return _finish(last, "{content}", "Not proposed")
+        raise ValueError(f"unexpected turn {last.kind}")
+
+    return scenario
+
+
+def _why(load: dict[str, Any]) -> str:
+    pays = load.get("all_in_rpm")
+    return f"{load['lane']}: ${pays:.2f}/mi all-in" if pays is not None else load["lane"]
+
+
+def careful_choice(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """What fits the truck, the best all-in $/mile first (the offline dispatch agent)."""
+    fits = [load for load in view["loads"] if fits_truck(load, view["limits"])]
+    return sorted(fits, key=lambda load: (-load["all_in_rpm"], load["match_id"]))
+
+
 def template_extraction(text: str) -> dict[str, Any]:
     """Answers like the extraction agent, using the template parsers (offline demo)."""
     parsed = run_template_parsers(text)
@@ -185,4 +238,5 @@ SCENARIOS: dict[str, Scenario] = {
     "shipper_desk": shipper_desk,
     "loadboard": loadboard,
     "negotiation": negotiation,
+    "truck_dispatch": truck_dispatch_by(careful_choice),
 }

@@ -87,6 +87,23 @@ SAVANNAH_LOADS: list[dict[str, Any]] = [
 ]  # fmt: skip
 
 
+# The fleet that goes with this board (`fleet` in a tenant config): two client carriers,
+# a dry van and a reefer of one and a flatbed of the other. The drivers are placeholders
+# (a deployment keeps people in .env); the ELD ids are the mock ELD's.
+SAVANNAH_FLEET: dict[str, Any] = {
+    "carriers": [{"mc": "223344", "dot": "3344556"}, {"mc": "334455"}],
+    "trucks": [
+        {"unit": "101", "carrier_mc": "223344", "equipment": "V", "length_ft": 53,
+         "home": "Savannah, GA", "eld_vehicle_id": "veh-101", "eld_driver_id": "drv-101"},
+        {"unit": "102", "carrier_mc": "223344", "equipment": "R", "length_ft": 53,
+         "home": "Atlanta, GA", "eld_vehicle_id": "veh-102", "min_rpm": 2.5},
+        {"unit": "201", "carrier_mc": "334455", "equipment": "F", "length_ft": 48,
+         "max_deadhead_miles": 100, "avoid_states": ["fl"]},
+    ],
+    "drivers": [{"name": f"Driver {unit}", "unit": unit} for unit in ("101", "102", "201")],
+}  # fmt: skip
+
+
 def seeded_board(**options: Any) -> dict[str, Any]:
     """A `providers.loadboard` entry that finds these loads."""
     return {"provider": "mock", "options": {"matches": SAVANNAH_LOADS, **options}}

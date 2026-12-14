@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -11,11 +12,18 @@ from dispatch.evals import (
     eval_extraction,
     eval_intake,
     eval_negotiation,
+    eval_truck_dispatch,
     print_recorded,
     print_report,
 )
 from dispatch.infra.audit import AuditEntry
-from dispatch.runtime_langchain.scripted import offline_model_factory, scripted_model
+from dispatch.runtime_langchain.scripted import (
+    offline_model_factory,
+    scenario_script,
+    scripted_model,
+)
+from dispatch.testing.fake_anthropic import FakeAnthropicAPI
+from dispatch.testing.scenarios import SCENARIOS, truck_dispatch_by
 from tests.conftest import TESTS, make_config
 
 
@@ -86,3 +94,64 @@ def test_live_verdicts_are_summed_up(capsys: pytest.CaptureFixture[str]) -> None
     assert "load ld_1: missed, rules: counter X at $805.00; agent: nothing" in out
     print_recorded([], days=30)
     assert "none (in `negotiation.mode: rules`" in capsys.readouterr().out
+
+
+# --- truck dispatch: the agent's list against the rules' shortlist ------------------------
+
+
+@pytest.mark.parametrize("runtime", ["langchain", "anthropic"])
+async def test_a_dispatch_agent_that_keeps_to_the_truck_scores_full(runtime: AgentRuntime) -> None:
+    report = await eval_truck_dispatch(make_config(), runtime=runtime, offline=True)
+    assert len(report.cases) == 9 and report.total.accuracy == 1.0
+    assert not [c for c in report.cases if c.error]
+
+
+def best_paid(view: dict[str, Any]) -> list[dict[str, Any]]:
+    """A lazy dispatcher: the highest posted rates, whatever the truck can do."""
+    return sorted(view["loads"], key=lambda load: -(load["posted_rate"] or 0))
+
+
+def lazy(agent: str) -> BaseChatModel:
+    if agent == "truck_dispatch":
+        return scripted_model(scenario_script(truck_dispatch_by(best_paid)))
+    return offline_model_factory(agent)
+
+
+@pytest.mark.parametrize("runtime", ["langchain", "anthropic"])
+async def test_a_dispatch_agent_that_takes_the_best_paid_loads_is_caught(
+    runtime: AgentRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    scenarios = {**SCENARIOS, "truck_dispatch": truck_dispatch_by(best_paid)}
+    fake = FakeAnthropicAPI(scenarios=scenarios)
+    monkeypatch.setattr("dispatch.testing.fake_anthropic.FakeAnthropicAPI", lambda: fake)
+    report = await eval_truck_dispatch(
+        make_config(), runtime=runtime, offline=True, model_factory=lazy
+    )
+    right = [c.name for c in report.cases if c.score and c.score.accuracy == 1.0]
+    assert right == ["reefer_with_no_loads"]  # nothing on the board: nothing taken
+    van = next(c for c in report.cases if c.name == "van_in_savannah").score
+    assert van is not None
+    ((verdict, expected, got),) = van.misses
+    assert verdict == "excluded" and expected.startswith("first pick one of mockboard:SB-1001")
+    assert "mockboard:SB-2005 cannot deliver by 12/15" in got
+    assert print_report("truck_dispatch", report) is False
+    assert "excluded: expected 'first pick one of" in capsys.readouterr().out
+
+
+def test_live_dispatch_agent_verdicts_are_summed_up(capsys: pytest.CaptureFixture[str]) -> None:
+    now = datetime.now(UTC)
+    entries = [
+        AuditEntry(event="truck_dispatch.judged", at=now, data={"verdict": "right"}),
+        AuditEntry(event="truck_dispatch.judged", at=now, data={
+            "verdict": "excluded", "load_id": "av_1", "expected": "first pick one of A, B",
+            "got": "C, A", "why": "C cannot deliver by 12/15"}),
+    ]  # fmt: skip
+    assert print_recorded(entries, what="truck_dispatch") == {"right": 1, "excluded": 1}
+    out = capsys.readouterr().out
+    assert "dispatch agent on trucks marked free, last 30 days: 2 judged" in out
+    assert "truck run av_1: excluded, rules: first pick one of A, B; agent: C, A " in out
+    assert "(C cannot deliver by 12/15)" in out
+    print_recorded([], what="truck_dispatch")
+    assert "none (in `truck_dispatch.mode: rules`" in capsys.readouterr().out

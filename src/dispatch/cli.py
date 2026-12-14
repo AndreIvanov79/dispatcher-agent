@@ -323,9 +323,11 @@ async def _fleet_import(args: argparse.Namespace, settings: Settings, config: Te
 
 async def _eval(args: argparse.Namespace, settings: Settings, config: TenantConfig) -> None:
     from dispatch.evals import (
+        RECORDED,
         eval_extraction,
         eval_intake,
         eval_negotiation,
+        eval_truck_dispatch,
         print_recorded,
         print_report,
     )
@@ -333,13 +335,16 @@ async def _eval(args: argparse.Namespace, settings: Settings, config: TenantConf
     if args.recorded:
         from dispatch.infra.system_db import SystemDB
 
-        if args.what != "negotiation":
-            sys.exit("--recorded is for `eval negotiation`")
+        if args.what not in RECORDED:
+            sys.exit("--recorded is for `eval negotiation` and `eval truck_dispatch`")
         entries = SystemDB(settings.system_db_url).audit_log(config.tenant_id)
-        print_recorded(entries.events("negotiation.judged"), days=args.days)
+        event = RECORDED[args.what][0]
+        print_recorded(entries.events(event), days=args.days, what=args.what)
         return
     if args.what == "negotiation":
         report = await eval_negotiation(config, runtime=args.runtime, offline=args.offline)
+    elif args.what == "truck_dispatch":
+        report = await eval_truck_dispatch(config, runtime=args.runtime, offline=args.offline)
     else:
         run = eval_extraction if args.what == "extraction" else eval_intake
         report = await run(config, runtime=args.runtime, offline=args.offline)
@@ -417,13 +422,15 @@ def main(argv: list[str] | None = None) -> None:
         "main database, for DISPATCH_FLEET_SOURCE=storage",
     )
 
-    evals = sub.add_parser("eval", help="model accuracy: golden set, negotiation vs the rules")
-    evals.add_argument("what", choices=["extraction", "intake", "negotiation"])
+    evals = sub.add_parser(
+        "eval", help="model accuracy: golden set; negotiation and truck dispatch vs the rules"
+    )
+    evals.add_argument("what", choices=["extraction", "intake", "negotiation", "truck_dispatch"])
     evals.add_argument("--offline", action="store_true", help="scripted models, no API calls")
     evals.add_argument(
         "--recorded",
         action="store_true",
-        help="negotiation: verdicts from live runs in agent mode, no calls",
+        help="negotiation, truck_dispatch: verdicts from live runs in agent mode, no calls",
     )
     evals.add_argument("--days", type=int, default=30, help="with --recorded: how far back")
 

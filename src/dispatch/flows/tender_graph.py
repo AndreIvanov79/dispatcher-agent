@@ -54,6 +54,7 @@ from dispatch.flows.lifecycle_graph import (
 )
 from dispatch.flows.structured import structured_call
 from dispatch.flows.truck_graph import (
+    TRUCK_DISPATCH,
     TRUCK_VALUES,
     build_truck_run,
     is_truck_subject,
@@ -181,18 +182,20 @@ class TenderFlow:
         self.config = config
         self.services = services or InboundServices()
         self.providers = providers
-        # agents on a model; `negotiation.mode: rules` runs that step without one
+        # agents on a model; `negotiation.mode: rules` runs that step without one,
+        # `truck_dispatch.mode: rules` has no such step
         rules = config.negotiation.mode == "rules"
+        trucks = (TRUCK_DISPATCH.name,) if config.truck_dispatch.mode == "agent" else ()
         self.runtimes: dict[str, AgentRuntime] = {
             agent: runtime or config.runtime_for(agent)
-            for agent in TENDER_AGENTS
+            for agent in (*TENDER_AGENTS, *trucks)
             if not (rules and agent == "negotiation")
         }
         self.audit = audit or MemoryAuditLog()
         self.idempotency = idempotency or MemoryIdempotencyStore()
         self.outbox = Outbox(self.idempotency, self.audit, config.tenant_id)
         self.ctx = tender.TenderContext(config, providers, prefer_llm)
-        specs = (tender.SHIPPER_DESK, tender.LOADBOARD, tender.NEGOTIATION)
+        specs = (tender.SHIPPER_DESK, tender.LOADBOARD, tender.NEGOTIATION, TRUCK_DISPATCH)
         names = dict.fromkeys(n for s in specs for n in s.tools)
         built = build_tools(
             providers,
@@ -202,6 +205,7 @@ class TenderFlow:
             document_store=self.services.document_store,
             renderer=inbound.renderer_for(self.ctx, self.services),
             mail_links=self.services.mail_links,
+            availabilities=self.services.availabilities,
         )
         self.tools: dict[str, Tool] = {t.name: t for t in built}
         self._model_factory = model_factory or (
@@ -230,7 +234,7 @@ class TenderFlow:
         self.lifecycle = build_lifecycle(self.ctx, self.steps, checkpointer, self._alert,
                                          services=self.services, outbox=self.outbox)  # fmt: skip
         self.trucks = build_truck_run(self.ctx, self.services, self.outbox, self.audit,
-                                      checkpointer)  # fmt: skip
+                                      checkpointer, self.steps)  # fmt: skip
 
     async def _alert(self, load_id: str, key: str, text: str) -> None:
         """A notice to the load's dispatcher, said once per key."""

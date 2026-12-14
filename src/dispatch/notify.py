@@ -450,11 +450,13 @@ def _pick_line(n: int, c: Candidate) -> list[str]:
     mc = f" MC {m.broker_mc}" if m.broker_mc else ""
     check = " ✓" if c.broker_check == "ok" else " (not checked)"
     posted = f"${m.rate:,.0f}" if m.rate is not None else "no rate posted"
+    why = [escape(f"💬 {c.why}")] if c.why else []
     return [
         f"<b>#{n} {escape(m.lane())}</b> · {escape(days)}",
         escape(f"{posted} · {c.loaded_miles} mi{estimated} · ${c.rpm:.2f}/mi · all-in "
                f"${c.all_in_rpm:.2f} ({c.deadhead_miles} mi empty){market}{reload}"),
         escape(f"{broker}{mc}{check} · bid ${c.bid:,.0f}"),
+        *why,
     ]  # fmt: skip
 
 
@@ -466,7 +468,8 @@ def shortlist_card(shortlist: Shortlist, *, truck: str, who: str, when: str) -> 
     ]
     found = (f"{shortlist.searched} loads found, {len(shortlist.excluded)} set aside"
              if shortlist.searched else "No loads found on the boards")  # fmt: skip
-    lines = [*head, escape(found + (": best first." if shortlist.picks else "."))]
+    by = " the dispatch agent's picks," if shortlist.by == "agent" else ""
+    lines = [*head, escape(found + (f":{by} best first." if shortlist.picks else "."))]
     for n, c in enumerate(shortlist.picks, start=1):
         lines += ["", *_pick_line(n, c)]
     if shortlist.excluded:

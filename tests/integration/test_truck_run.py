@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
 
 from dispatch.adapters.mock.mail import MockMailbox
 from dispatch.domain import Direction, Load, LoadStatus
@@ -22,6 +24,8 @@ from dispatch.runtime_langchain.scripted import (
     scripted_model,
 )
 from dispatch.testing.boards import seeded_board
+from dispatch.testing.fake_anthropic import FakeAnthropicAPI
+from dispatch.testing.scenarios import SCENARIOS, Action, Turn
 from tests.conftest import FLEET, fixture_text, golden
 from tests.integration.test_worker import ANNA, BORIS, STRANGER, World, make_world
 
@@ -584,3 +588,124 @@ async def test_a_revised_rate_con_moves_the_booked_load_and_keeps_the_pdf(
         assert load.carrier is not None and load.carrier.rate == Decimal("2900")
         kinds = [d.kind for d in load.documents]
         assert "rate_confirmation" in kinds and kinds.count("load_sheet") == 2
+
+
+# --- truck_dispatch.mode: agent ------------------------------------------------------------
+
+
+def judged(world: World) -> list[dict[str, Any]]:
+    return [e.data for e in world.db.audit_log("test").events("truck_dispatch.judged")]
+
+
+def picked(card_text: str) -> list[str]:
+    return [line[3:].split("</b>")[0] for line in card_text.splitlines() if line.startswith("<b>#")]
+
+
+@pytest.mark.parametrize("runtime", ["langchain", "anthropic"])
+async def test_in_agent_mode_the_dispatch_agent_orders_the_card(
+    runtime: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on = {
+        "truck_dispatch": {"mode": "agent"},
+        "agent_runtime_overrides": {"truck_dispatch": runtime},
+    }
+    async with truck_world(tmp_path, monkeypatch, **on) as world:
+        assert world.worker.flow.runtimes["truck_dispatch"] == runtime
+        card = await free_101(world)
+        text = card["text"]
+        assert text.splitlines()[2] == (
+            "11 loads found, 5 set aside: the dispatch agent's picks, best first."
+        )
+        # the offline agent: what fits the truck, best all-in $/mile first
+        assert picked(text) == [
+            "#1 Savannah, GA → Dallas, TX", "#2 Hinesville, GA → Atlanta, GA",
+            "#3 Savannah, GA → Nashville, TN", "#4 Savannah, GA → Miami, FL",
+            "#5 Jacksonville, FL → Charlotte, NC",
+        ]  # fmt: skip
+        assert "💬 Savannah, GA → Dallas, TX: $2.87/mi all-in" in text
+        (verdict,) = judged(world)
+        assert verdict["verdict"] == "right" and verdict["unit"] == "101"
+        assert verdict["got"].startswith("mockboard:SB-1001, mockboard:SB-1002, mockboard:SB-1005")
+        (item,) = world.db.open_availabilities("test")
+        kept = world.db.availability_extra("test", item.id)["shortlist"]
+        assert kept["by"] == "agent" and kept["rules_order"][2] == "mockboard:SB-1003"
+        said = await press(world, ANNA, card, "✉️ Bid #3")  # the agent's #3, the code's bid
+        assert said[0].startswith("🔔 <b>Bid #3 for truck 101: $1,200</b>")
+        assert "Savannah, GA → Nashville, TN" in said[0]
+
+
+async def test_a_dispatch_agent_list_that_breaks_a_rule_is_trimmed_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.test_evals import lazy  # the highest posted rates, whatever the truck
+
+    async with truck_world(tmp_path, monkeypatch, truck_dispatch={"mode": "agent"},
+                           flow={"model_factory": lazy}) as world:  # fmt: skip
+        said = await say(world, ANNA, "/free 101 Savannah, GA 12/14 08:00")
+        free, warning, card = said
+        assert free["text"].startswith("🟢 Truck 101 is free")
+        assert str(warning["chat_id"]) == str(ANNA)
+        assert warning["text"].startswith(
+            "⚠️ Truck 101: the dispatch agent picked loads that break a rule (mockboard:SB-2005 "
+            "cannot deliver by 12/15 (there 12/17 22:00); mockboard:SB-2002 broker MC 689930: "
+            "authority not active;"
+        )
+        assert (
+            "the rules: first pick one of mockboard:SB-1001, mockboard:SB-1002, "
+            in (warning["text"])
+        )
+        assert "It said: “Proposed for the card: #1 mockboard:SB-2005" in warning["text"]
+        text = card["text"]
+        assert picked(text) == ["#1 Savannah, GA → Dallas, TX"]  # the one it may bid on
+        assert (
+            "ℹ️ the agent's pick Savannah, GA → Los Angeles, CA: cannot deliver by 12/15 "
+            "(there 12/17 22:00), left out" in text
+        )
+        assert [label for label, _ in world.telegram.buttons(card)] == [
+            "✉️ Bid #1", "🔄 Refresh", "✖ Done"
+        ]  # fmt: skip
+        assert [v["verdict"] for v in judged(world)] == ["excluded"]
+        # 🔄 asks the agent again: a new list, judged and told again
+        said = await press(world, ANNA, card, "🔄 Refresh")
+        assert said[0].startswith("⚠️ Truck 101: the dispatch agent picked loads")
+        assert said[1].startswith("🚚 <b>Truck 101")
+        assert [v["verdict"] for v in judged(world)] == ["excluded", "excluded"]
+
+
+def model_down(agent: str) -> BaseChatModel:
+    if agent == "truck_dispatch":
+
+        def script(messages: list[BaseMessage]) -> AIMessage:
+            raise ConnectionError("model down")
+
+        return scripted_model(script)
+    return offline_model_factory(agent)
+
+
+def api_down(turns: list[Turn]) -> Action:
+    raise ConnectionError("model down")
+
+
+@pytest.mark.parametrize("runtime", ["langchain", "anthropic"])
+async def test_when_the_dispatch_agent_fails_the_card_shows_the_rules_list(
+    runtime: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeAnthropicAPI(scenarios={**SCENARIOS, "truck_dispatch": api_down})
+    flow = {"model_factory": model_down, "anthropic_client": fake.client()}
+    on = {
+        "truck_dispatch": {"mode": "agent"},
+        "agent_runtime_overrides": {"truck_dispatch": runtime},
+    }
+    async with truck_world(tmp_path, monkeypatch, flow=flow, **on) as world:
+        _, warning, card = await say(world, ANNA, "/free 101 Savannah, GA 12/14 08:00")
+        assert warning["text"].startswith("⚠️ Truck 101: the dispatch agent failed (")
+        assert warning["text"].endswith("); the card shows the rules' list.")
+        text = card["text"]
+        assert text.splitlines()[2] == "11 loads found, 5 set aside: best first."
+        assert picked(text)[2] == "#3 Jacksonville, FL → Charlotte, NC"  # the rules' order
+        assert "ℹ️ the dispatch agent failed: the rules' list" in text
+        (verdict,) = judged(world)
+        assert verdict["verdict"] == "failed"
+        assert "ConnectionError" in verdict["got"]  # the SDK's APIConnectionError on anthropic
+        said = await press(world, ANNA, card, "✉️ Bid #1")  # the bids work as ever
+        assert said[0].startswith("🔔 <b>Bid #1 for truck 101: $2,900</b>")

@@ -1,16 +1,22 @@
 """A truck marked free: its own run, one thread per `/free` (`tenant:truck:<av_id>`).
 
-    rank → card → wait: pick | refresh | booked | cancel
+    rank → [truck_dispatch agent] → card → wait: pick | refresh | booked | cancel
     pick ─→ bid_check ─(email, allowed)→ [bid_approve] → bid_send → wait
                       └─(stale button, sent already, no email, denied)→ wait (a notice says why)
     refresh → rank (a new card; the buttons of the old one are refused)
     cancel → close → END          booked → END
 
 The shortlist and the bid are the code's (`truck_dispatch`): which loads, in what
-order, for how much. The dispatcher picks one; the bid email waits for an approval
-like any external action (`policies.actions.bid_load`: `auto` sends it on the pick,
-`deny_if` sees the computed facts: rpm, all_in_rpm, deadhead_miles, market_pct,
-broker_check, rate_to_min_rpm). A rate confirmation in answer books the truck.
+order, for how much. With `truck_dispatch.mode: agent` the dispatch agent chooses the
+loads and their order from the facts alone (`list_candidates`, `propose_shortlist`); the
+rules judge its list (audit `truck_dispatch.judged`, a notice when it is not right), the
+card leaves out what breaks a rule and the bids stay the code's. When the agent fails,
+the card shows the rules' list.
+
+The dispatcher picks one; the bid email waits for an approval like any external action
+(`policies.actions.bid_load`: `auto` sends it on the pick, `deny_if` sees the computed
+facts: rpm, all_in_rpm, deadhead_miles, market_pct, broker_check, rate_to_min_rpm). A
+rate confirmation in answer books the truck.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
@@ -27,9 +33,10 @@ from langgraph.types import interrupt
 from dispatch.availability import when_local
 from dispatch.domain import Availability
 from dispatch.domain.models import AvailabilityStatus, utcnow
+from dispatch.flows.agent_steps import AgentResult, AgentStep, AgentSteps, merge_runs
 from dispatch.flows.inbound import InboundServices
 from dispatch.flows.lifecycle_graph import wait_for
-from dispatch.flows.tender import TenderContext
+from dispatch.flows.tender import AgentSpec, TenderContext
 from dispatch.infra.audit import AuditSink
 from dispatch.infra.idempotency import InDoubtError, Outbox
 from dispatch.notify import bid_card, shortlist_buttons, shortlist_card
@@ -38,13 +45,35 @@ from dispatch.ports.base import Capability, Port
 from dispatch.ports.fleet import Fleet
 from dispatch.ports.mail import OutgoingMail
 from dispatch.tools.replies import bid_subject, bid_text
-from dispatch.truck_dispatch import Candidate, Shortlist, make_shortlist
+from dispatch.truck_dispatch import (
+    Candidate,
+    PicksJudgement,
+    Shortlist,
+    agent_shortlist,
+    judge_picks,
+    make_shortlist,
+    proposed,
+)
 
 log = logging.getLogger(__name__)
 
 BID_ACTION = "bid_load"
 TRUCK_EVENTS = ("pick", "refresh", "booked", "cancel")
 TRUCK_VALUES = ("availability_id", "dispatcher", "unit_number", "round", "bid_summary", "load_id")
+TRUCK_DISPATCH = AgentSpec(
+    "truck_dispatch",
+    "truck_dispatch",
+    ("list_candidates", "propose_shortlist"),
+    max_model_calls=6,
+    max_tool_calls=6,
+)
+
+
+def truck_dispatch_task(availability_id: str) -> str:
+    return (
+        f"Truck {availability_id} is free. Call list_candidates, choose the loads for the "
+        "dispatcher's card and give them, best first, with propose_shortlist."
+    )
 
 
 class TruckState(TypedDict, total=False):
@@ -59,6 +88,8 @@ class TruckState(TypedDict, total=False):
     load_id: str | None  # the load it was booked with
     closed: bool | None
     last_event: dict[str, Any] | None
+    claude_runs: Annotated[dict[str, Any], merge_runs]  # the dispatch agent (anthropic)
+    claude_decisions: Annotated[dict[str, Any], merge_runs]
 
 
 def truck_thread_id(tenant_id: str, availability_id: str) -> str:
@@ -130,10 +161,17 @@ def build_truck_run(
     outbox: Outbox,
     audit: AuditSink,
     checkpointer: BaseCheckpointSaver | None,
+    steps: AgentSteps | None = None,
 ) -> Any:
+    """`steps`: the agent steps of the flow; the dispatch agent runs when
+    `truck_dispatch.mode` is `agent` (and needs them)."""
     run = _Run(ctx, services, outbox, audit)
     config = ctx.config
     settings = config.truck_dispatch
+    agent = settings.mode == "agent"
+    if agent and steps is None:
+        raise ValueError("truck_dispatch.mode: agent needs the flow's agent steps")
+    name = TRUCK_DISPATCH.name
 
     async def rank(state: TruckState) -> TruckState:
         av = await run.availability(state["availability_id"])
@@ -144,10 +182,51 @@ def build_truck_run(
         round_ = (state.get("round") or 0) + 1
         dumped = shortlist.model_dump(mode="json")
         await run.keep(av.id, shortlist=dumped, round=round_)
-        return {"shortlist": dumped, "round": round_, "bid": None, "bid_answer": None}
+        return {"shortlist": dumped, "round": round_, "bid": None, "bid_answer": None,
+                "claude_runs": {name: None}, "claude_decisions": {name: {}}}  # fmt: skip
 
     def after_rank(state: TruckState) -> str:
-        return END if state.get("closed") else "card"
+        if state.get("closed"):
+            return END
+        return name if agent else "card"
+
+    async def finish_dispatch(state: TruckState, result: AgentResult) -> TruckState:
+        """The agent's list, judged by the rules' shortlist made before it ran: into
+        the audit, to the dispatcher when it is not right. The card gets the agent's
+        list without the loads the code would not bid on."""
+        av_id, round_ = state["availability_id"], state.get("round") or 1
+        rules = Shortlist.model_validate(state.get("shortlist") or {})
+        picks = proposed(result.calls)
+        verdict = judge_picks(rules, picks)
+        said = result.text.strip()
+        audit.record("truck_dispatch.judged", load_id=av_id, verdict=verdict.verdict,
+                     expected=verdict.expected, got=verdict.got, why=verdict.why,
+                     said=said[:500], unit=rules.unit_number)  # fmt: skip
+        if not verdict.right:
+            await run.tell(state, f"judged:{round_}", _judged_text(rules, verdict, said))
+        final = agent_shortlist(rules, picks, settings.shortlist_size)
+        dumped = final.model_dump(mode="json")
+        await run.keep(av_id, shortlist=dumped)
+        return {"shortlist": dumped}
+
+    async def dispatch_failed(state: TruckState, exc: Exception) -> TruckState:
+        """The agent failed (its model down, say): the card shows the rules' list, the
+        dispatcher is told, and the audit has it as a verdict of its own."""
+        av_id, round_ = state["availability_id"], state.get("round") or 1
+        rules = Shortlist.model_validate(state.get("shortlist") or {})
+        error = f"{type(exc).__name__}: {exc}"
+        log.warning("dispatch agent for %s failed: %s", av_id, error)
+        audit.record("truck_dispatch.judged", load_id=av_id, verdict="failed",
+                     expected="a list", got=error[:500], why="", said="",
+                     unit=rules.unit_number)  # fmt: skip
+        await run.tell(state, f"failed:{round_}",
+                       f"⚠️ Truck {rules.unit_number}: the dispatch agent failed "
+                       f"({type(exc).__name__}); the card shows the rules' list.")  # fmt: skip
+        note = "the dispatch agent failed: the rules' list"
+        final = rules.model_copy(update={"notes": [*rules.notes, note]})
+        dumped = final.model_dump(mode="json")
+        await run.keep(av_id, shortlist=dumped)
+        return {"shortlist": dumped}
 
     async def card(state: TruckState) -> TruckState:
         av_id, round_ = state["availability_id"], state.get("round") or 1
@@ -337,6 +416,10 @@ def build_truck_run(
 
     graph = StateGraph(TruckState)
     graph.add_node("rank", rank)
+    if agent and steps is not None:
+        step = AgentStep(TRUCK_DISPATCH, truck_dispatch_task, finish_dispatch,
+                         subject="availability_id", fallback=dispatch_failed)  # fmt: skip
+        steps.add(graph, step, lambda state: "card", ["card"])
     graph.add_node("card", card)
     graph.add_node("wait", wait_for(*TRUCK_EVENTS, subject="availability_id"))
     graph.add_node("bid_check", bid_check)
@@ -345,7 +428,7 @@ def build_truck_run(
     graph.add_node("close", close)
     graph.add_node("booked", booked)
     graph.add_edge(START, "rank")
-    graph.add_conditional_edges("rank", after_rank, ["card", END])
+    graph.add_conditional_edges("rank", after_rank, [name if agent else "card", END])
     graph.add_edge("card", "wait")
     graph.add_conditional_edges("wait", after_wait, ["bid_check", "rank", "close", "booked"])
     graph.add_conditional_edges("bid_check", after_bid_check, ["wait", "bid_approve", "bid_send"])
@@ -354,6 +437,21 @@ def build_truck_run(
     graph.add_edge("close", END)
     graph.add_edge("booked", END)
     return graph.compile(checkpointer=checkpointer, name="truck_run")
+
+
+def _judged_text(rules: Shortlist, verdict: PicksJudgement, said: str) -> str:
+    what = {
+        "missed": "proposed no load",
+        "unknown": f"picked loads that are not on the boards ({verdict.why})",
+        "excluded": f"picked loads that break a rule ({verdict.why})",
+        "not_top": f"put first a load further down ({verdict.why})",
+    }.get(verdict.verdict, verdict.verdict)
+    quoted = f" It said: “{said[:300]}”" if said else ""
+    return (
+        f"⚠️ Truck {rules.unit_number}: the dispatch agent {what}; the rules: "
+        f"{verdict.expected}.{quoted} The card leaves out loads that break a rule; "
+        "🔄 Refresh asks again."
+    )
 
 
 def _facts(c: Candidate, min_rpm: float) -> dict[str, Any]:

@@ -44,7 +44,11 @@ class Tool:
     policy_args: PolicyArgsFn | None = None
 
     def input_schema(self) -> dict[str, Any]:
-        return self.args_model.model_json_schema()
+        """The arguments' JSON schema, nested models written out in place (no `$ref`)."""
+        schema = self.args_model.model_json_schema()
+        defs = schema.pop("$defs", {})
+        inlined: dict[str, Any] = _inline(schema, defs)
+        return inlined
 
     def validate(self, args: Mapping[str, Any]) -> BaseModel:
         try:
@@ -65,6 +69,18 @@ class Tool:
             raise ToolError(f"{exc} Do not retry it; tell the dispatcher.") from exc
         except (PortError, InvalidTransitionError, ValueError) as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _inline(node: Any, defs: Mapping[str, Any]) -> Any:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            rest = {k: v for k, v in node.items() if k != "$ref"}
+            return {**_inline(defs[ref.removeprefix("#/$defs/")], defs), **rest}
+        return {k: _inline(v, defs) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_inline(v, defs) for v in node]
+    return node
 
 
 async def policy_view(tool: Tool, args: Mapping[str, Any]) -> dict[str, Any]:

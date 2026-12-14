@@ -5,10 +5,11 @@ the bid on the best one goes to its broker on an approval; the worker restarts; 
 broker's rate confirmation answers the bid and books the truck; the driver gets the
 instructions (forwarded by the dispatcher, or sent by the bot: DISPATCH_DRIVER_MESSAGES)
 and the load is dispatched. The fleet comes from the config, or from the main database
-it was imported into (DISPATCH_FLEET_SOURCE). As in the brokered run, the outside (mail
-server, load board, Telegram) outlives the restarts and everything of ours is opened
-again from storage. At the end nothing outside happened twice and every external action
-is in the audit log.
+it was imported into (DISPATCH_FLEET_SOURCE); the shortlist from the rules, or from the
+dispatch agent the rules judge (`truck_dispatch.mode: agent`, on either runtime). As in
+the brokered run, the outside (mail server, load board, Telegram) outlives the restarts
+and everything of ours is opened again from storage. At the end nothing outside happened
+twice and every external action is in the audit log.
 """
 
 from __future__ import annotations
@@ -29,7 +30,13 @@ from langchain_core.language_models import BaseChatModel
 
 from dispatch.adapters.messaging.telegram import TelegramBot
 from dispatch.adapters.mock.mail import MockMailbox
-from dispatch.config import DriverMessages, FleetSettings, FleetSourceName, TenantConfig
+from dispatch.config import (
+    AgentRuntime,
+    DriverMessages,
+    FleetSettings,
+    FleetSourceName,
+    TenantConfig,
+)
 from dispatch.domain import Direction, Load, LoadStatus
 from dispatch.fleet import ConfigFleet, fleet_source, fleet_store, import_fleet
 from dispatch.flows.inbound import InboundServices
@@ -93,6 +100,8 @@ def outside(
     messages: DriverMessages,
     fleet: FleetSourceName,
     url: str | None = None,
+    *,
+    agent: AgentRuntime | None = None,  # the dispatch agent's runtime; None: the rules
 ) -> Outside:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
     monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", "-100")
@@ -113,7 +122,8 @@ def outside(
         ],
         # kept in the main database: the YAML has no trucks, `fleet import` put them there
         fleet=FLEET if fleet == "config" else {"source": "storage"},
-        truck_dispatch={"driver_messages": messages},
+        truck_dispatch={"driver_messages": messages, "mode": "agent" if agent else "rules"},
+        agent_runtime_overrides={"truck_dispatch": agent} if agent else {},
     )
     return Outside(
         config=config,
@@ -155,7 +165,7 @@ async def worker(world: Outside) -> AsyncIterator[Worker]:
         availabilities=db,
     )
     async with open_flow(
-        config, state_url=world.state_url, runtime="langchain", offline=True,
+        config, state_url=world.state_url, offline=True,
         model_factory=models, providers=providers, audit=db.audit_log(tenant),
         idempotency=db.idempotency_store(tenant), services=services,
     ) as flow:  # fmt: skip
@@ -220,6 +230,9 @@ async def walk(world: Outside, messages: DriverMessages) -> None:
     async with worker(world) as w:
         from_config = isinstance(w.flow.providers.fleet, ConfigFleet)
         assert from_config is (world.config.fleet.source == "config")
+        if world.config.truck_dispatch.mode == "agent":
+            overrides = world.config.agent_runtime_overrides
+            assert w.flow.runtimes["truck_dispatch"] == overrides["truck_dispatch"]
         tg.say(ANNA, "/free 101 Savannah, GA 12/14 08:00")
         await w.poll_telegram_once()
         shortlist = cards(world)[-1]
@@ -314,6 +327,9 @@ async def walk(world: Outside, messages: DriverMessages) -> None:
     assert not [e for e in entries if e.event == "action.in_doubt"]
     (booked,) = [e.data for e in entries if e.event == "truck.booked"]
     assert booked["how"] == "an answer to our bid"
+    # the dispatch agent's list was judged once, and right (so nobody was told)
+    judged = [e.data["verdict"] for e in entries if e.event == "truck_dispatch.judged"]
+    assert judged == (["right"] if world.config.truck_dispatch.mode == "agent" else [])
 
 
 @pytest.mark.parametrize(("messages", "fleet"), CASES)
@@ -324,6 +340,14 @@ async def test_a_free_truck_goes_all_the_way_to_a_dispatched_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await walk(outside(tmp_path, monkeypatch, messages, fleet), messages)
+
+
+@pytest.mark.parametrize("runtime", ["langchain", "anthropic"])
+async def test_the_dispatch_agent_makes_the_list_on_either_runtime(
+    runtime: AgentRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = outside(tmp_path, monkeypatch, "dispatcher", "config", agent=runtime)
+    await walk(world, "dispatcher")
 
 
 @pytest.mark.postgres

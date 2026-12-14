@@ -7,16 +7,21 @@ the broker may operate (authority active, not out of service: broker rules, not 
 carrier vetting, which fails anyone without cargo insurance). Loads that break a
 rule are set aside with the reason; the rest get points and a bid the code computes.
 The best few get a count of reloads out of their delivery city.
+
+With `truck_dispatch.mode: agent` the dispatch agent chooses from the same facts without
+the points or the verdicts (`agent_view`); its list is judged by the rules' shortlist
+(`judge_picks`) and the card leaves out what the code would not bid on (`agent_shortlist`).
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from decimal import ROUND_CEILING, Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -43,6 +48,8 @@ RELOAD_RADIUS = 75
 MARKET_POINTS_CAP = 30
 
 BrokerCheck = Literal["ok", "unchecked"]
+# What a broker lookup found, in the words the dispatch agent reads (`facts`).
+BROKER_WORDS = {"ok": "authority active", "unchecked": "not checked"}
 
 
 class Candidate(BaseModel):
@@ -64,12 +71,15 @@ class Candidate(BaseModel):
     broker_check: BrokerCheck = "unchecked"
     score: float = 0.0
     reasons: list[str] = Field(default_factory=list)
+    facts: dict[str, Any] = Field(default_factory=dict)  # what the dispatch agent sees
+    why: str | None = None  # the dispatch agent's reason, when it picked this load
 
 
 class Excluded(BaseModel):
     match_id: str
     lane: str
     reason: str
+    facts: dict[str, Any] = Field(default_factory=dict)  # as far as they were worked out
 
 
 class Shortlist(BaseModel):
@@ -80,15 +90,25 @@ class Shortlist(BaseModel):
     made_at: AwareDatetime
     searched: int  # loads the boards returned
     picks: list[Candidate] = Field(default_factory=list)  # best first
+    others: list[Candidate] = Field(default_factory=list)  # break no rule, below the list
     excluded: list[Excluded] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)  # what could not be checked
+    limits: dict[str, Any] = Field(default_factory=dict)  # the truck's, as the rules used them
+    by: Literal["rules", "agent"] = "rules"  # whose order `picks` are in
+    rules_order: list[str] = Field(default_factory=list)  # the rules' picks, best first
 
     def pick(self, number: int) -> Candidate | None:
         """#1 is the best."""
         return self.picks[number - 1] if 1 <= number <= len(self.picks) else None
 
     def candidate(self, match_id: str) -> Candidate | None:
-        return next((c for c in self.picks if c.match_id == match_id), None)
+        return next((c for c in [*self.picks, *self.others] if c.match_id == match_id), None)
+
+    def loads(self) -> list[dict[str, Any]]:
+        """Every load the boards gave, with its facts and no verdict or rank: what the
+        dispatch agent chooses from (by match id)."""
+        found = [c.facts for c in [*self.picks, *self.others]] + [e.facts for e in self.excluded]
+        return sorted((f for f in found if f), key=lambda f: str(f["match_id"]))
 
 
 def _money(amount: Decimal) -> Decimal:
@@ -176,27 +196,30 @@ class _Brokers:
 
     def __init__(self, providers: Providers) -> None:
         self.vetting = providers.with_capability(Port.VETTING, Capability.CARRIER_LOOKUP)
-        self.seen: dict[str, tuple[BrokerCheck | None, str]] = {}
+        self.seen: dict[str, tuple[BrokerCheck | None, str, str]] = {}
 
-    async def check(self, mc: str | None) -> tuple[BrokerCheck | None, str]:
-        """("ok", why) | ("unchecked", why) | (None, why it is excluded)."""
+    async def check(self, mc: str | None) -> tuple[BrokerCheck | None, str, str]:
+        """("ok", why, words) | ("unchecked", why, words) | (None, why it is excluded,
+        words): `words` say what was found, without the verdict."""
         if not mc:
-            return "unchecked", "no broker MC posted: not checked"
+            return "unchecked", "no broker MC posted: not checked", "not checked"
         if mc in self.seen:
             return self.seen[mc]
-        result: tuple[BrokerCheck | None, str] = ("unchecked", f"broker MC {mc} not checked")
+        result: tuple[BrokerCheck | None, str, str] = (
+            "unchecked", f"broker MC {mc} not checked", "not checked"
+        )  # fmt: skip
         for provider in self.vetting:
             try:
                 profile = await provider.lookup(mc_number=mc)
             except PortError as exc:
-                result = ("unchecked", f"broker MC {mc} not checked: {exc}")
+                result = ("unchecked", f"broker MC {mc} not checked: {exc}", "not checked")
                 continue
             if profile.authority_active is False or profile.allowed_to_operate is False:
-                result = (None, f"broker MC {mc}: authority not active")
+                result = (None, f"broker MC {mc}: authority not active", "authority not active")
             elif profile.out_of_service:
-                result = (None, f"broker MC {mc}: out of service")
+                result = (None, f"broker MC {mc}: out of service", "out of service")
             else:
-                result = ("ok", f"broker MC {mc}: authority active")
+                result = ("ok", f"broker MC {mc}: authority active", "authority active")
             break
         self.seen[mc] = result
         return result
@@ -269,7 +292,15 @@ async def make_shortlist(
         place=availability.place,
         made_at=now,
         searched=0,
-    )
+        limits={"equipment": truck.equipment.value,
+                "trailer_ft": truck.equipment_length_ft,
+                "max_weight_lbs": settings.max_weight_lbs,
+                "avoid_states": sorted(limits.avoid),
+                "max_deadhead_miles": limits.deadhead,
+                "min_rpm": limits.min_rpm,
+                "pickup_by_local": f"{PICKUP_BY:%H:%M} on the pickup day",
+                "deliver_by_local": "23:59 on the delivery day"},
+    )  # fmt: skip
     here = _point(availability.place)
     parsed = split_city_state(availability.place)
     if here is None or parsed is None:
@@ -291,14 +322,17 @@ async def make_shortlist(
     drive_left = hos.drive_remaining_min if hos else DRIVE_MIN
     if hos is None:
         shortlist.notes.append("hours of service unknown: a full day assumed")
+    shortlist.limits["drive_left_hours"] = round(drive_left / 60, 1)
+    shortlist.limits["free_from_local"] = _local(start, availability.place)
     brokers, market = _Brokers(providers), _Market(providers)
 
     candidates: list[Candidate] = []
     for match in sorted(matches, key=lambda m: m.match_id):
+        facts = _board_facts(match)
 
-        def skip(reason: str, match: LoadMatch = match) -> None:
+        def skip(reason: str, match: LoadMatch = match, facts: dict[str, Any] = facts) -> None:
             shortlist.excluded.append(Excluded(match_id=match.match_id, lane=match.lane(),
-                                               reason=reason))  # fmt: skip
+                                               reason=reason, facts=dict(facts)))  # fmt: skip
 
         if match.equipment is not truck.equipment:
             skip(f"needs {match.equipment.value}, the truck is {truck.equipment.value}")
@@ -321,6 +355,7 @@ async def make_shortlist(
             skip(f"cannot place the pickup {match.origin}")
             continue
         deadhead = road_miles_estimate(here, pickup)
+        facts["deadhead_miles"] = deadhead
         if deadhead > limits.deadhead:
             skip(f"{deadhead} mi empty to the pickup, over {limits.deadhead}")
             continue
@@ -328,8 +363,10 @@ async def make_shortlist(
         if not loaded:
             skip(f"cannot place the delivery {match.destination}")
             continue
+        facts.update(loaded_miles=loaded, miles_estimated=not match.miles)
         eta = _drive(start, deadhead, drive_left)
         latest = _by_day_end(match.pickup_date, match.origin, PICKUP_BY)
+        facts.update(at_pickup_local=_local(eta, match.origin), makes_pickup=eta <= latest)
         if eta > latest:
             skip(f"cannot reach the pickup on {match.pickup_date:%m/%d} "
                  f"(there {_local(eta, match.origin)})")  # fmt: skip
@@ -338,13 +375,16 @@ async def make_shortlist(
         rested = load_from - eta >= timedelta(minutes=BREAK_MIN)  # waited for the pickup day
         left_after = DRIVE_MIN if rested else _left_after(drive_left, deadhead)
         delivered = _drive(load_from, loaded, left_after)
-        if match.delivery_date and delivered > _by_day_end(
-            match.delivery_date, match.destination, time(23, 59)
-        ):
+        late = bool(match.delivery_date) and delivered > _by_day_end(
+            match.delivery_date or match.pickup_date, match.destination, time(23, 59)
+        )
+        facts.update(delivered_local=_local(delivered, match.destination), makes_delivery=not late)
+        if late:
             skip(f"cannot deliver by {match.delivery_date:%m/%d} "
                  f"(there {_local(delivered, match.destination)})")  # fmt: skip
             continue
-        verdict, broker_why = await brokers.check(match.broker_mc)
+        verdict, broker_why, broker_words = await brokers.check(match.broker_mc)
+        facts["broker_authority"] = broker_words
         if verdict is None:
             skip(broker_why)
             continue
@@ -353,11 +393,18 @@ async def make_shortlist(
                             settings.bid_over_posted_max)  # fmt: skip
         rate = match.rate if match.rate is not None else bid
         rpm = float(rate) / loaded
+        all_in = float(rate) / (loaded + deadhead)
+        pct = rpm / market_rpm - 1 if market_rpm else None
+        facts.update(
+            pays=float(rate),
+            rpm=round(rpm, 3),
+            all_in_rpm=round(all_in, 3),
+            market_rpm=market_rpm,
+            market_pct=round(pct, 3) if pct is not None else None,
+        )
         if rpm < limits.min_rpm:
             skip(f"pays ${rpm:.2f}/mi, under the truck's ${limits.min_rpm:.2f} minimum")
             continue
-        all_in = float(rate) / (loaded + deadhead)
-        pct = rpm / market_rpm - 1 if market_rpm else None
         reasons = [
             f"${rate:,.0f} for {loaded} mi{' (estimated)' if not match.miles else ''}: "
             f"${rpm:.2f}/mi, all-in ${all_in:.2f}/mi with {deadhead} mi empty",
@@ -384,6 +431,7 @@ async def make_shortlist(
                 pickup_eta=eta,
                 broker_check=verdict,
                 reasons=reasons,
+                facts=facts,
             )
         )
 
@@ -395,10 +443,27 @@ async def make_shortlist(
     for c in candidates:
         c.score = _points(c, settings)
     candidates.sort(key=lambda c: (-c.score, c.match_id))
-    shortlist.picks = candidates[:size]
+    shortlist.picks, shortlist.others = candidates[:size], candidates[size:]
+    shortlist.rules_order = [c.match_id for c in shortlist.picks]
     if settings.road_miles:
         await _road_deadhead(providers, availability.place, shortlist.picks)
     return shortlist
+
+
+def _board_facts(match: LoadMatch) -> dict[str, Any]:
+    return {
+        "match_id": match.match_id,
+        "lane": match.lane(),
+        "pickup_date": match.pickup_date.isoformat(),
+        "delivery_date": match.delivery_date.isoformat() if match.delivery_date else None,
+        "equipment": match.equipment.value,
+        "length_ft": match.length_ft,
+        "weight_lbs": match.weight_lbs,
+        "posted_rate": float(match.rate) if match.rate is not None else None,
+        "broker": match.broker_name,
+        "broker_mc": match.broker_mc,
+        "delivers_to_state": match.destination[-2:].upper(),
+    }
 
 
 def _points(c: Candidate, settings: TruckDispatchSettings) -> float:
@@ -438,7 +503,7 @@ async def _count_reloads(
                 max_deadhead_miles=RELOAD_RADIUS,
             )
             seen[key] = len(await _search(providers, criteria, notes))
-        c.reloads = seen[key]
+        c.reloads = c.facts["reloads"] = seen[key]
         loads = "1 load" if c.reloads == 1 else f"{c.reloads} loads"
         c.reasons.insert(2, f"{loads} out of {c.match.destination} on {day:%m/%d}")
 
@@ -454,5 +519,113 @@ async def _road_deadhead(providers: Providers, place: str, picks: Sequence[Candi
         except PortError as exc:
             log.warning("road miles %s → %s: %s", place, c.match.origin, exc)
             continue
-        c.deadhead_miles = route.miles
-        c.all_in_rpm = round(float(c.rate) / (c.loaded_miles + route.miles), 3)
+        c.deadhead_miles = c.facts["deadhead_miles"] = route.miles
+        c.all_in_rpm = c.facts["all_in_rpm"] = round(
+            float(c.rate) / (c.loaded_miles + route.miles), 3
+        )
+
+
+# --- the dispatch agent (`truck_dispatch.mode: agent`) -------------------------------------
+
+TruckVerdict = Literal["right", "missed", "unknown", "excluded", "not_top"]
+TOP = 3  # the agent's first pick must be one of the rules' first three
+
+
+def agent_view(shortlist: Shortlist, size: int) -> dict[str, Any]:
+    """What `list_candidates` gives the dispatch agent: the truck, its limits and every
+    load the boards gave with its facts. No points, no order, no verdict: choosing is
+    the agent's job."""
+    return {
+        "availability_id": shortlist.availability_id,
+        "truck": shortlist.unit_number,
+        "free_in": shortlist.place,
+        "limits": shortlist.limits,
+        "pick_up_to": size,
+        "loads": shortlist.loads(),
+        "notes": shortlist.notes,
+    }
+
+
+def proposed(calls: Sequence[tuple[str, Mapping[str, Any]]]) -> list[dict[str, Any]] | None:
+    """The agent's list: the picks of its last `propose_shortlist` call (None: no call)."""
+    last = next((args for name, args in reversed(calls) if name == "propose_shortlist"), None)
+    if last is None:
+        return None
+    picks = last.get("picks")
+    if not isinstance(picks, list):
+        return []
+    return [dict(p) if isinstance(p, Mapping) else {"match_id": str(p)} for p in picks]
+
+
+@dataclass(frozen=True)
+class PicksJudgement:
+    """right: no unknown or set aside load and the first pick among the rules' first
+    three (none when the rules have none); missed: no list when the rules have one;
+    unknown: a load the boards did not give; excluded: a load that breaks a rule;
+    not_top: the first pick is further down the rules' order."""
+
+    verdict: TruckVerdict
+    expected: str  # the rules' first picks, in words
+    got: str  # the agent's list, in words
+    why: str = ""  # what was wrong
+
+    @property
+    def right(self) -> bool:
+        return self.verdict == "right"
+
+
+def judge_picks(shortlist: Shortlist, picks: Sequence[Mapping[str, Any]] | None) -> PicksJudgement:
+    """The agent's list against the rules' shortlist made before it ran."""
+    top = shortlist.rules_order[:TOP]
+    order = [*shortlist.rules_order, *(c.match_id for c in shortlist.others)]
+    expected = f"first pick one of {', '.join(top)}" if top else "nothing: every load breaks a rule"
+    ids = [str(p.get("match_id")) for p in picks or []]
+    got = ", ".join(ids) or "nothing"
+    known = {str(f["match_id"]) for f in shortlist.loads()}
+    if unknown := [i for i in ids if i not in known]:
+        return PicksJudgement("unknown", expected, got, f"not on the boards: {', '.join(unknown)}")
+    set_aside = {e.match_id: e.reason for e in shortlist.excluded}
+    if bad := [i for i in ids if i in set_aside]:
+        why = "; ".join(f"{i} {set_aside[i]}" for i in bad)
+        return PicksJudgement("excluded", expected, got, why)
+    if not ids:
+        return PicksJudgement("missed" if top else "right", expected, got)
+    if ids[0] not in top:
+        rank = order.index(ids[0]) + 1 if ids[0] in order else len(order) + 1
+        return PicksJudgement("not_top", expected, got, f"{ids[0]} is #{rank} by the rules")
+    return PicksJudgement("right", expected, got)
+
+
+def agent_shortlist(
+    shortlist: Shortlist, picks: Sequence[Mapping[str, Any]] | None, size: int
+) -> Shortlist:
+    """The card's list in agent mode: the agent's picks in its order with its reasons.
+    A load that breaks a rule or is not on the boards is left out (a note says so): the
+    bid is the code's, and the code bids only on loads it checked. When nothing the
+    agent picked can be bid on, the card shows the rules' list."""
+    pool = {c.match_id: c for c in [*shortlist.picks, *shortlist.others]}
+    set_aside = {e.match_id: e for e in shortlist.excluded}
+    chosen: list[Candidate] = []
+    notes: list[str] = []
+    for pick in picks or []:
+        match_id = str(pick.get("match_id"))
+        found = pool.get(match_id)
+        if found is None:
+            e = set_aside.get(match_id)
+            what = f"{e.lane}: {e.reason}" if e else f"{match_id}: not on the boards"
+            notes.append(f"the agent's pick {what}, left out")
+            continue
+        if any(c.match_id == match_id for c in chosen) or len(chosen) == size:
+            continue
+        why = str(pick.get("why") or "").strip()[:300] or None
+        chosen.append(found.model_copy(update={"why": why}))
+    if not chosen:
+        if shortlist.picks:
+            notes.append("the agent picked no load to bid on: the rules' list")
+        return shortlist.model_copy(update={"notes": [*shortlist.notes, *notes]})
+    taken = {c.match_id for c in chosen}
+    rest = [c for c in [*shortlist.picks, *shortlist.others] if c.match_id not in taken]
+    return shortlist.model_copy(
+        update={"picks": chosen, "others": rest, "by": "agent",
+                "notes": [*shortlist.notes, *notes]}
+    )  # fmt: skip

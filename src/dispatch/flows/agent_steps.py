@@ -21,6 +21,7 @@ from anthropic import AsyncAnthropic
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import StateGraph
 from langgraph.types import interrupt
 
@@ -65,6 +66,9 @@ class AgentStep:
     task: Callable[[str], str]  # the subject's id → the agent's task
     finish: Callable[[Any, AgentResult], Awaitable[Any]]  # → state update
     subject: str = "load_id"  # the state key holding what the agent works on
+    # When the agent fails (its model down, a bug): → state update, and the graph goes on
+    # as after `finish`. None: the run stops at the step and resumes from it.
+    fallback: Callable[[Any, Exception], Awaitable[Any]] | None = None
 
 
 def final_text(result: dict[str, Any]) -> str:
@@ -132,7 +136,15 @@ class AgentSteps:
 
             async def lc_node(state: State) -> State:
                 task = step.task(state[step.subject] or "")
-                result = await lc_agent.ainvoke({"messages": [HumanMessage(task)]})
+                try:
+                    result = await lc_agent.ainvoke({"messages": [HumanMessage(task)]})
+                except GraphBubbleUp:  # an approval's interrupt: the run pauses
+                    raise
+                except Exception as exc:
+                    if step.fallback is None:
+                        raise
+                    failed: State = await step.fallback(state, exc)
+                    return failed
                 update: State = await step.finish(state, langchain_result(result))
                 return update
 
@@ -166,7 +178,15 @@ class AgentSteps:
             raw = (state.get("claude_decisions") or {}).get(name) or {}
             decisions = {k: Decision.model_validate(v) for k, v in raw.items()}
             thread_id = config["configurable"]["thread_id"]
-            result = await claude.run(run, thread_id=thread_id, decisions=decisions)
+            try:
+                result = await claude.run(run, thread_id=thread_id, decisions=decisions)
+            except GraphBubbleUp:
+                raise
+            except Exception as exc:
+                if step.fallback is None:
+                    raise
+                failed: State = await step.fallback(state, exc)
+                return {**failed, "claude_runs": {name: None}, "claude_decisions": {name: {}}}
             update: State = {
                 "claude_runs": {name: result.model_dump(mode="json")},
                 "claude_decisions": {name: {}},
@@ -194,7 +214,8 @@ class AgentSteps:
             return {"claude_decisions": {name: decisions}}
 
         async def after(state: State) -> str:
-            if state["claude_runs"][name]["status"] == "paused":
+            run = (state.get("claude_runs") or {}).get(name) or {}
+            if run.get("status") == "paused":
                 return approval
             target = route(state)
             return str(await target) if inspect.isawaitable(target) else target
